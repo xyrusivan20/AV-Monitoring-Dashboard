@@ -1,8 +1,11 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   REPORT_LINES,
-  TARGETS_2026,
-  ACTUAL_2025,
+  TARGETS,
+  monthsCounted,
+  previousYear,
+  startYear,
+  yearsWith,
   monthlyReport,
   reportLinesOf,
   defaultLinesFor,
@@ -13,6 +16,62 @@ import {
   sum as sumTo,
   type AccRow,
 } from './features/accomplishments';
+import {
+  canMove,
+  formMode,
+  handOf,
+  hasEnded,
+  importStop,
+  movesFor,
+  movesFrom,
+  skippedEndorsement,
+  statusOptions,
+  whoDeclined,
+  whyLocked,
+  type ChainRecord,
+  type FormMode,
+  readLog,
+} from './features/workflow';
+import {
+  changedKeys,
+  conflicts,
+  crewWithoutRole,
+  isTransientServerError,
+  mergeCrew,
+  restoreDraft,
+  sameCrew,
+  sheetProblem,
+  withCompanions,
+  type CrewRow,
+} from './features/saves';
+import { findSame, plainTitle, prepare, samePairs, type Hit, type Rec } from './features/dedupe';
+import {
+  checkPerson,
+  mentions,
+  monogram,
+  OFFICE_DOMAIN,
+  readPeople,
+  teamDuring,
+  teamSize,
+  teamSizeText,
+  whoIs,
+  type Access,
+  type Person,
+  type PersonForm,
+  type TeamRow,
+} from './features/team';
+import {
+  countHolders,
+  plainLog,
+  sortTrack,
+  trackForm,
+  trackRow,
+  type Holder,
+  type TrackInput,
+  type TrackNames,
+  type TrackRow,
+  type TrackStep,
+} from './features/tracker';
 
 /* ============================================================================
    AV NEXUS — Broadcast & Digital Media Section (DOST-STII)
@@ -165,7 +224,9 @@ function readIdToken(jwt: string): { email: string; name: string; picture: strin
 
 type NetKind =
   | 'offline' | 'timeout' | 'network' | 'http' | 'html' | 'parse'
-  | 'server' | 'auth' | 'setup';
+  | 'server' | 'auth' | 'setup'
+  // v7.5: may ibang nagse-save, o sandaling pumalya ang Google. Uulitin, hindi itatapon.
+  | 'busy';
 
 class NetError extends Error {
   kind: NetKind;
@@ -185,7 +246,7 @@ class NetError extends Error {
 function isRetryable(err: unknown): boolean {
   if (!(err instanceof NetError)) return true;
   if (err.kind === 'http') return err.status === 408 || err.status === 429 || err.status >= 500;
-  return err.kind === 'timeout' || err.kind === 'network' || err.kind === 'html' || err.kind === 'parse';
+  return ['timeout', 'network', 'html', 'parse', 'busy'].includes(err.kind);
 }
 
 function netMessage(err: unknown): string {
@@ -623,6 +684,8 @@ interface SyncProbe {
   date: string;
   /** Mga ID na may parehong pamagat at petsa BAGO pa ito ginawa. */
   known: string[];
+  /** v7.5: mga ref ng online form sa Remarks — mas siguradong tugma kaysa sa pamagat. */
+  refs?: string[];
 }
 
 interface SyncOp {
@@ -639,6 +702,8 @@ interface SyncOp {
   state: 'queued' | 'sending' | 'failed';
   lastError: string;
   ambiguous: boolean;
+  /** v7.5: hanggang dito, sinisilip lang ang sheet; hindi pa ipinapadala ulit ang bagong record. */
+  unsureUntil?: number;
   sendingSince?: number;
   /** Ang anyo ng event sa screen habang hindi pa kumpirmado. */
   event?: AVEvent | null;
@@ -655,14 +720,32 @@ interface SyncOp {
 interface SettledOp {
   at: number;
   create: boolean;
-  event: AVEvent;
+  event?: AVEvent | null;
   realId?: string;
+  /** v7.5: ang crew na kakasulat lang, para hindi bumalik sa luma ang screen. */
+  crew?: { eventId: string; rows: CrewRow[] };
 }
 
 const QUEUE_KEY = 'avnexus.outbox.v2';
 const LEASE_KEY = 'avnexus.outbox.lease';
 const TAB_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const MAX_AUTO_ATTEMPTS = 4;
+/**
+ * v7.5: gaano katagal hihintayin ang sheet bago ulitin ang BAGONG record na hindi
+ * alam kung nakarating. Ang Apps Script ay natatapos pa rin kahit nauna nang sumuko
+ * ang browser. Dati, makalipas ang 2–4 segundo ay ipinapadala ulit, kaya nadodoble.
+ */
+const UNSURE_MS = { timeout: 120000, other: 30000 };
+/** Bersyon ng AVNexus.gs bilang numero: v7.5 → 705. Mula rito, kusang nahuhuli ng server ang ulit. */
+const SERVER_75 = 705;
+const SERVER_V_KEY = 'avnexus.serverVersion.v1';
+function readServerVersion(): number {
+  try {
+    return Number(window.localStorage.getItem(SERVER_V_KEY)) || 0;
+  } catch {
+    return 0;
+  }
+}
 /** Kapag hindi magamit ang localStorage (private mode), dito muna. */
 let memQueue: SyncOp[] = [];
 let queuePersisted = true;
@@ -810,7 +893,9 @@ async function probeExisting(p: SyncProbe): Promise<string | null> {
   const want = normTitle(p.title);
   for (const r of rows) {
     const id = String(r[idCol] || '');
-    if (!id || p.known.includes(id) || normTitle(String(r[titleCol] || '')) !== want) continue;
+    if (!id || p.known.includes(id)) continue;
+    if (p.refs?.some((ref) => hasRef(String(r['Remarks'] || ''), ref))) return id;
+    if (normTitle(String(r[titleCol] || '')) !== want) continue;
     const d = parseDate(r[dateCol]);
     if (p.date && (!d || dayKey(d) !== p.date)) continue;
     return id;
@@ -863,6 +948,8 @@ function overlayEvents(
    ====================================================================== */
 
 interface AppConfig {
+  /** v7.5: lahat ng tao, pati ang umalis na, may petsa kung kailan nasa team. */
+  people: Person[];
   team: TeamMember[];
   official: Record<string, OfficialInfo>;
   clientTiers: string[];
@@ -874,8 +961,6 @@ interface AppConfig {
 type ConfigSource = 'built-in' | 'saved' | 'sheet';
 
 const CONFIG_KEY = 'avnexus.config.v1';
-const truthy = (v: unknown) => v === true || /^(true|yes|y|1|oo)$/i.test(String(v ?? '').trim());
-const falsy = (v: unknown) => v === false || /^(false|no|n|0|hindi)$/i.test(String(v ?? '').trim());
 
 function configPart(raw: any): Record<string, unknown> {
   const c = raw && typeof raw.config === 'object' && raw.config ? raw.config : raw || {};
@@ -886,27 +971,11 @@ function configPart(raw: any): Record<string, unknown> {
 function parseConfig(raw: unknown): AppConfig | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const c = configPart(raw);
-  const team: TeamMember[] = [];
-  const official: Record<string, OfficialInfo> = {};
-  const admins: string[] = [];
-  let supervisor = '';
-  rowsOf(c.personnel).forEach((p) => {
-    const key = String(p.key ?? p.name ?? '').trim();
-    if (!key || key.length > 40 || falsy(p.active)) return;
-    const fullName = String(p.fullName ?? p.full_name ?? '').trim();
-    if (fullName) {
-      official[key] = {
-        fullName,
-        designation: String(p.designation ?? p.position ?? '').trim(),
-        ...(p.label ? { label: String(p.label).trim() } : {}),
-      };
-    }
-    if (!falsy(p.team) && !team.some((t) => t.name.toLowerCase() === key.toLowerCase())) {
-      team.push({ name: key, image: String(p.image ?? p.photo ?? '').trim() });
-    }
-    if (truthy(p.admin)) admins.push(key.toLowerCase());
-    if (!supervisor && truthy(p.supervisor)) supervisor = key;
-  });
+  const people = readPeople(rowsOf(c.personnel));
+  const team = teamOf(people);
+  const official = officialOf(people);
+  const admins = people.filter((p) => p.active && p.admin).map((p) => p.key.toLowerCase());
+  let supervisor = people.find((p) => p.active && p.supervisor)?.key || '';
   const tiers: string[] = Array.isArray(c.clientTiers)
     ? Array.from(new Set((c.clientTiers as unknown[]).map((t) => String(t ?? '').trim()).filter(Boolean)))
     : [];
@@ -917,6 +986,7 @@ function parseConfig(raw: unknown): AppConfig | null {
   }
   const crew = Number(c.crewPerEvent);
   return {
+    people: team.length ? people : DEFAULT_PEOPLE,
     team: team.length ? team : DEFAULT_TEAM,
     official: team.length ? official : DEFAULT_OFFICIAL,
     clientTiers: tiers.length >= 2 ? tiers : [...DEFAULT_CLIENT_TIERS],
@@ -927,6 +997,7 @@ function parseConfig(raw: unknown): AppConfig | null {
 }
 
 function applyConfig(c: AppConfig) {
+  PEOPLE = c.people;
   TEAM = c.team;
   OFFICIAL = c.official;
   CLIENT_TIERS = c.clientTiers;
@@ -1020,9 +1091,13 @@ function useConfig() {
   return { source: state.source, version: state.version, adopt };
 }
 
-/** Ilang tao ang seksyon ngayon — sumusunod sa listahan mula sa config. */
-function crewOnHand(): number {
-  return Math.max(1, TEAM.length);
+/**
+ * Ilang tao ang seksyon SA ARAW NA IYON (ngayon, kapag walang ibinigay). v7.5: dati, ang
+ * bilang ng team ngayon ang ginagamit kahit sa nakaraang taon — kaya kapag nadagdagan
+ * ang tao, biglang nababawasan ang "kulang sa tao" ng mga ulat na tapos na.
+ */
+function crewOnHand(day: Date = new Date()): number {
+  return Math.max(1, teamSize(PEOPLE, day));
 }
 
 /** Pangalan para sa dropdown; isinasama ang kasalukuyang halaga kung wala na sa listahan. */
@@ -1099,7 +1174,6 @@ const SYSTEMS: SystemApp[] = [
  */
 interface TeamMember {
   name: string;
-  image: string;
 }
 
 interface OfficialInfo {
@@ -1107,25 +1181,59 @@ interface OfficialInfo {
   designation: string;
   /** Pangalan sa dropdown, hal. "Ma'am Lotus". */
   label?: string;
+  /** Wala na sa team, pero may mga record at IPCR pa. */
+  former?: boolean;
 }
 
-const DEFAULT_TEAM: TeamMember[] = [
-  { name: 'Xyrus', image: '/crew/xyrus-640.webp' },
-  { name: 'Marx', image: '/crew/marx-640.webp' },
-  { name: 'Reiner', image: '/crew/reiner-640.webp' },
-  { name: 'Pat', image: '/crew/pat-640.webp' },
-];
+/** v7.5: wala nang larawan dito; initials ang ipinapakita. Sina Aaron at Wendel ay mula Enero 2027. */
+const DEFAULT_PEOPLE: Person[] = readPeople([
+  { key: 'Xyrus', fullName: 'Xyrus Ivan B. De Gracia', designation: 'Audio Visual Aides Technician IV', admin: true },
+  { key: 'Marx', fullName: 'Marx Lenin G. Halili', designation: 'Science Research Specialist II' },
+  { key: 'Reiner', fullName: 'Reiner M. Zagada', designation: 'Audio Visual Aides Technician III' },
+  { key: 'Pat', fullName: 'Patrick James Lee C. Alfonso', designation: 'Photographer II' },
+  { key: 'Aaron', joined: '2027-01-01' },
+  { key: 'Wendel', joined: '2027-01-01' },
+  { key: 'Lotus', fullName: 'Ma. Lotuslei P. Dimagiba', designation: 'Supervising SRS', label: "Ma'am Lotus", team: false, supervisor: true },
+]);
 
-const DEFAULT_OFFICIAL: Record<string, OfficialInfo> = {
-  Xyrus: { fullName: 'Xyrus Ivan B. De Gracia', designation: 'Audio Visual Aides Technician IV' },
-  Marx: { fullName: 'Marx Lenin G. Halili', designation: 'Science Research Specialist II' },
-  Reiner: { fullName: 'Reiner M. Zagada', designation: 'Audio Visual Aides Technician III' },
-  Pat: { fullName: 'Patrick James Lee C. Alfonso', designation: 'Photographer II' },
-  Lotus: { fullName: 'Ma. Lotuslei P. Dimagiba', designation: 'Supervising SRS', label: "Ma'am Lotus" },
-};
+/** Ang mga puwedeng i-assign ngayon. */
+function teamOf(people: Person[]): TeamMember[] {
+  return people.filter((p) => p.team && p.active).map((p) => ({ name: p.key }));
+}
 
+/** Buong pangalan at posisyon, para sa IPCR at mga ulat. Nasa dulo ang mga wala na sa team. */
+function officialOf(people: Person[]): Record<string, OfficialInfo> {
+  const out: Record<string, OfficialInfo> = {};
+  [...people.filter((p) => p.active), ...people.filter((p) => !p.active)].forEach((p) => {
+    out[p.key] = {
+      fullName: p.fullName || p.key,
+      designation: p.designation,
+      ...(p.label ? { label: p.label } : {}),
+      ...(p.active ? {} : { former: true }),
+    };
+  });
+  return out;
+}
+
+const DEFAULT_TEAM: TeamMember[] = teamOf(DEFAULT_PEOPLE);
+const DEFAULT_OFFICIAL: Record<string, OfficialInfo> = officialOf(DEFAULT_PEOPLE);
+
+let PEOPLE: Person[] = DEFAULT_PEOPLE;
 let TEAM: TeamMember[] = DEFAULT_TEAM;
 let OFFICIAL: Record<string, OfficialInfo> = DEFAULT_OFFICIAL;
+
+/** Mga kilalang pangalan, para sa whoIs() at mentions(). */
+function knownPeople(): { key: string; fullName: string }[] {
+  return Object.keys(OFFICIAL).map((k) => ({ key: k, fullName: OFFICIAL[k].fullName }));
+}
+
+/**
+ * Nakasulat ba ang taong ito sa lumang column na may ilang pangalan ("Xyrus, Pat")? Buong
+ * salita ang tugma. Dati, kahit anong bahagi ng salita — kaya mabibilang kay "Ron" si "Aaron".
+ */
+function isIn(text: string | undefined, key: string): boolean {
+  return mentions(text || '', key, knownPeople());
+}
 /** Ang Supervising SRS sa OFFICIAL — siya ang "Verified by" at ang Supervisor Tally ng IPCR. */
 let SUPERVISOR_KEY = 'Lotus';
 /** Pangalang (maliit na titik) itinuturing na admin habang wala pang sagot ang server. */
@@ -1957,7 +2065,8 @@ const FULFIL_META: Record<
     chip: 'bg-red-100 text-red-800 border-red-200',
   },
   declined: {
-    label: 'Declined by the Division Chief', hex: '#B42318',
+    // v7.5: kategorya lang ito. Kung SINO ang tumanggi, nasa declinedText.
+    label: 'Declined', hex: '#B42318',
     chip: 'bg-red-100 text-red-800 border-red-200',
   },
   cancelled: {
@@ -2546,8 +2655,8 @@ function latestActivityFor(
   outputs: Output[]
 ): LatestActivity | null {
   const n = name.toLowerCase();
-  const cov = coverages.find((c) => (c.personnel || '').toLowerCase().includes(n)) ?? null;
-  const outs = outputs.filter((o) => (o.personnel || '').toLowerCase().includes(n));
+  const cov = coverages.find((c) => isIn(c.personnel, name)) ?? null;
+  const outs = outputs.filter((o) => isIn(o.personnel, name));
   const out = pickLatest(outs, (o) => o.delivered || o.assigned || o.target);
 
   if (!cov && !out) return null;
@@ -2664,10 +2773,32 @@ function greetingFor(d: Date): string {
 type IconName =
   | 'events' | 'production' | 'archive' | 'compliance' | 'register' | 'reports'
   | 'services' | 'gatepass' | 'search' | 'plus' | 'kiosk' | 'print' | 'output'
-  | 'triage' | 'refresh' | 'logout' | 'close' | 'sheet' | 'menu' | 'sun' | 'moon' | 'chart';
+  | 'triage' | 'refresh' | 'logout' | 'close' | 'sheet' | 'menu' | 'sun' | 'moon' | 'chart' | 'work' | 'track' | 'team';
 
 /** Stroke icons sa 24-unit grid. Iginuhit dito para walang bagong dependency. */
 const ICON_PATHS: Record<IconName, React.ReactNode> = {
+  work: (
+    <>
+      <path d="m3.5 6.3 1.6 1.6L8 5" />
+      <path d="m3.5 12.3 1.6 1.6L8 11" />
+      <path d="m3.5 18.3 1.6 1.6L8 17" />
+      <path d="M11.5 6.5h9M11.5 12.5h9M11.5 18.5h9" />
+    </>
+  ),
+  team: (
+    <>
+      <circle cx="9" cy="8" r="3.25" />
+      <path d="M3 19.5c.5-3.3 2.9-5.25 6-5.25s5.5 1.95 6 5.25" />
+      <path d="M15.5 5.2a3.25 3.25 0 0 1 0 5.6M17.6 14.7c1.8.7 3 2.4 3.4 4.8" />
+    </>
+  ),
+  track: (
+    <>
+      <circle cx="5.5" cy="18.5" r="2" />
+      <circle cx="18.5" cy="5.5" r="2" />
+      <path d="M7.5 18.5h8a3.25 3.25 0 0 0 0-6.5h-7a3.25 3.25 0 0 1 0-6.5h8" />
+    </>
+  ),
   chart: (
     <>
       <path d="M3.5 20.5h17" />
@@ -3061,7 +3192,7 @@ function roleOf(user: SignedInUser | null, actor: string): string {
   const n = (user.name || actor || '').toLowerCase();
   if (n.includes('division chief')) return 'dc';
   if (n.includes('srs') || n.includes('supervising')) return 'srs';
-  if (ADMIN_NAMES.some((a) => a && n.includes(a))) return 'admin';
+  if (ADMIN_NAMES.includes(whoIs(n, knownPeople()).toLowerCase())) return 'admin';
   return 'staff';
 }
 
@@ -3425,16 +3556,6 @@ function SignInGate({
         {error && (
           <div className="mt-5 rounded-[12px] border border-red-200 bg-red-50 px-4 py-3 text-[12px] leading-relaxed text-red-800">
             <p>{error}</p>
-            {health && health.registeredAccounts.length > 0 && (
-              <>
-                <p className="mt-3 text-red-600">Registered accounts:</p>
-                <ul className="mt-1 space-y-0.5 font-mono text-[11px] text-red-600">
-                  {health.registeredAccounts.map((a) => (
-                    <li key={a}>{a}</li>
-                  ))}
-                </ul>
-              </>
-            )}
             <p className="mt-3 text-red-600">
               To use a different Google account, sign out of Google in this browser or
               open the dashboard in a private window.
@@ -3869,7 +3990,7 @@ function ProductionBoard({
 
 function ProductionScoreboard({ outputs, people }: { outputs: Output[]; people: string[] }) {
   const rows = people.map((name) => {
-    const mine = outputs.filter((o) => (o.personnel || '').toLowerCase().includes(name.toLowerCase()));
+    const mine = outputs.filter((o) => isIn(o.personnel, name));
     const done = mine.filter((o) => o.stage === 'approved' || o.stage === 'published');
     const rated = mine.map(deliveredOnTime).filter((v) => v !== null) as boolean[];
     const onTime = rated.length ? Math.round((rated.filter(Boolean).length / rated.length) * 100) : null;
@@ -5622,7 +5743,7 @@ function ServiceLedger({ ev, compact = false }: { ev: AVEvent; compact?: boolean
   if (notLive) {
     const head =
       ev.approval === 'declined'
-        ? 'Declined by the Division Chief'
+        ? declinedText(ev)
         : ev.approval === 'cancelled'
         ? 'Cancelled by the client'
         : 'Moved by the client to another date';
@@ -6189,6 +6310,112 @@ function EventSummary({ events }: { events: AVEvent[] }) {
 }
 
 /**
+ * v7.5: ANG DESISYON, BILANG MGA BUTTON. Ginagamit ng My work (phone) at ng event form.
+ * Ang lumalabas lang ay ang puwede sa yugtong ito (workflow.ts). Ang bawat isa ay may
+ * kumpirmasyon, at hinihingi ang dahilan kapag hindi itutuloy ang request.
+ */
+function DecisionBar({
+  ev,
+  role,
+  evaluator,
+  canNote,
+  onDecide,
+}: {
+  ev: AVEvent;
+  role: string;
+  evaluator: boolean;
+  /** Tinatanggap na ba ng server ang maikling tala kapag ibinabalik (v7.5 pataas)? */
+  canNote: boolean;
+  onDecide: (to: ApprovalKey, o: { reason?: string; note?: string }) => void;
+}) {
+  const hand = handOf(role, evaluator);
+  const moves = movesFor(hand, ev.approval, supervisorName());
+  const [pick, setPick] = useState<ApprovalKey | null>(null);
+  const [text, setText] = useState('');
+  const [more, setMore] = useState(false);
+  const chosen = moves.find((m) => m.to === pick) || null;
+  if (!moves.length) {
+    return <p className="av-note av-dim">{whyLocked(hand, ev.approval, supervisorName())}</p>;
+  }
+  if (chosen) {
+    const note = chosen.kind === 'back' && canNote;
+    const missing = chosen.needsReason && !text.trim();
+    return (
+      <div className="av-decide is-open" role="group" aria-label={chosen.label}>
+        <p className="av-decide-q">
+          {chosen.label}: “{ev.title || ev.id}”?
+        </p>
+        {(chosen.needsReason || note) && (
+          <label className="block">
+            <span className="av-decide-l">{chosen.needsReason ? 'Reason (required)' : 'What needs to be fixed (optional)'}</span>
+            <textarea
+              autoFocus
+              rows={3}
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder={
+                chosen.kind === 'client'
+                  ? 'For example: The office moved the event to February.'
+                  : chosen.kind === 'stop'
+                  ? 'For example: No available personnel, the team is deployed to another DOST event.'
+                  : 'For example: The request letter is missing.'
+              }
+            />
+          </label>
+        )}
+        <div className="av-decide-row">
+          <button type="button" className="av-btn-ghost" onClick={() => (setPick(null), setText(''))}>
+            Back
+          </button>
+          <button
+            type="button"
+            className={`av-btn disabled:cursor-not-allowed disabled:opacity-40 ${chosen.kind === 'stop' ? 'is-stop' : ''}`}
+            disabled={missing}
+            onClick={() => {
+              const t = text.trim();
+              onDecide(chosen.to, chosen.needsReason ? { reason: t } : t ? { note: t } : {});
+              setPick(null);
+              setText('');
+            }}
+          >
+            {chosen.kind === 'go' ? `Yes, ${chosen.label.charAt(0).toLowerCase()}${chosen.label.slice(1)}` : chosen.label}
+          </button>
+        </div>
+      </div>
+    );
+  }
+  const main = moves.filter((m) => m.kind !== 'client');
+  const client = moves.filter((m) => m.kind === 'client');
+  return (
+    <div className="av-decide" role="group" aria-label="Your decision">
+      <div className="av-decide-row">
+        {main.map((m) => (
+          <button
+            key={m.to}
+            type="button"
+            className={m.kind === 'go' ? 'av-btn' : `av-btn-ghost ${m.kind === 'stop' ? 'is-stop' : ''}`}
+            onClick={() => setPick(m.to)}
+          >
+            {m.label}
+          </button>
+        ))}
+        {client.length > 0 && !more && (
+          <button type="button" className="av-decide-more" onClick={() => setMore(true)}>
+            The client cancelled or moved it
+          </button>
+        )}
+        {more &&
+          client.map((m) => (
+            <button key={m.to} type="button" className="av-btn-ghost" onClick={() => setPick(m.to)}>
+              {m.label}
+            </button>
+          ))}
+      </div>
+    </div>
+  );
+}
+
+/**
  * Buong detalye at pag-edit ng isang event.
  * Dalawang hanay ng checkbox: HINILING at NAIBIGAY. Awtomatikong lumalabas
  * ang agwat, at hindi makaka-save nang no reason kapag may kulang.
@@ -6199,6 +6426,9 @@ function EventSummary({ events }: { events: AVEvent[] }) {
 function EventModal({
   existing,
   prefill = null,
+  latest = null,
+  onDecide,
+  canNote = false,
   onMarkDone,
   onRecordPast,
   onClose,
@@ -6216,16 +6446,21 @@ function EventModal({
 }: {
   existing: AVEvent | null;
   prefill?: AVEvent | null;
+  /** v7.5: ang parehong record ngayon, kung sakaling may nagbago habang nakabukas ang form. */
+  latest?: AVEvent | null;
+  /** v7.5: ang desisyon ng SRS at ng Division Chief — isang pindot, hindi dropdown. */
+  onDecide?: (ev: AVEvent, to: ApprovalKey, o: { reason?: string; note?: string }) => void;
+  canNote?: boolean;
   /** SRS II o admin — sila lang ang nag-e-evaluate (triage). */
   evaluator?: boolean;
-  findDup?: (title: string, date: string) => AVEvent | null;
+  findDup?: (rec: Rec) => DupHit | null;
   onOpenExisting?: (ev: AVEvent) => void;
   /** Galing sa online form at hindi na para sa triage: tapos na, aprubado, tinanggihan o kinansela. */
   intent?: IntakeMode;
   onLogPast?: (
     payload: Record<string, string>,
     crew: { personnel: string; roles: string[]; status: string }[],
-    intent: IntakeMode
+    intent: 'done' | 'declined' | 'cancelled'
   ) => void;
   onMarkDone?: (ev: AVEvent) => void;
   onRecordPast?: (ev: AVEvent) => void;
@@ -6233,7 +6468,9 @@ function EventModal({
   onSubmit: (
     payload: Record<string, string>,
     id: string | null,
-    crew: { personnel: string; roles: string[]; status: string }[]
+    crew: { personnel: string; roles: string[]; status: string }[],
+    /** v7.5: ang laman noong binuksan, para ang binago lang ang ipadala. */
+    opened?: { fields: Record<string, string>; crew: CrewRow[]; record: AVEvent }
   ) => void;
   onNotify: (id: string) => void;
   submitting: boolean;
@@ -6247,12 +6484,7 @@ function EventModal({
 
   // Ang laman sa simula: ang record mismo, o ang sagot sa request form.
   const seed = existing ?? prefill;
-  /**
-   * FIX: dati, ang "Review first" ng isang tapos nang request mula sa form ay
-   * laging napupunta sa triage — walang paraan para i-save ito bilang tapos
-   * mula sa modal. Ngayon, dala ng modal ang layunin at sa import ito dumadaan.
-   */
-  const pastIntent: IntakeMode | null = !existing && intent && intent !== 'triage' ? intent : null;
+  const hand = handOf(role, evaluator);
   const [f, setF] = useState({
     title: seed?.title ?? '',
     client: seed?.client ?? '',
@@ -6262,17 +6494,13 @@ function EventModal({
     eventDate: seed ? iso(seed.eventDate) : '',
     endDate: seed ? iso(seed.endDate) : '',
     // Bagong record → dumadaan muna sa AV triage, kapareho ng galing sa Form.
-    approvalStatus: pastIntent
-      ? APPROVAL_META[PAST_STATUS[pastIntent]].label
-      : seed
-      ? APPROVAL_META[seed.approval].label
-      : APPROVAL_META['for-evaluation'].label,
+    approvalStatus: APPROVAL_META[seed?.approval ?? 'for-evaluation'].label,
     approvalRemarks: seed?.approvalRemarks ?? '',
     clientTier: seed?.clientTier || CLIENT_TIERS[CLIENT_TIERS.length - 1],
     urgentNote: seed?.urgentNote ?? '',
     priority: seed ? classifyPriority(seed.priority) : 'Normal',
     reason: seed?.reason ?? '',
-    lead: seed?.lead || defaultPerson('Xyrus'),
+    lead: seed?.lead ?? '',
     team: seed?.team ?? '',
     targetDate: seed ? iso(seed.targetDate) : '',
     dateDelivered: seed ? iso(seed.dateDelivered) : '',
@@ -6285,6 +6513,24 @@ function EventModal({
   const [agreed, setAgreed] = useState<string[]>(
     seed ? (seed.agreed.length ? seed.agreed : seed.requested) : []
   );
+
+  /**
+   * v7.5: BAGONG RECORD NG EVENT NA TAPOS NA. Naihatid na ba? Kapag oo, isang record
+   * lang ang ginagawa at diretso Delivered. Dati, pumapasok muna ito sa triage at
+   * pinapalitan ng pangalawang record — doon galing ang mga doble sa sheet.
+   * null = hindi pa sinasagot, kaya hindi pa mase-save.
+   */
+  const endedNew = !existing && hasEnded(parseDate(f.endDate) || parseDate(f.eventDate), new Date());
+  const [served, setServed] = useState<boolean | null>(intent === 'done' ? true : null);
+  /** Tapos na ang request: sa import ito dumadaan, hindi sa approval chain. */
+  const pastIntent: 'done' | 'declined' | 'cancelled' | null = existing
+    ? null
+    : intent === 'cancelled' || (intent === 'declined' && endedNew)
+    ? intent
+    : endedNew && served
+    ? 'done'
+    : null;
+  const askServed = endedNew && intent !== 'cancelled' && intent !== 'declined';
   /**
    * Hindi na ito ini-edit. Ang paghahatid ay nasa pipeline; ang halagang
    * ito ay sinusundan lang ang pinangako kapag Done na ang Client delivery.
@@ -6307,10 +6553,10 @@ seed?.pipeline ?? {
   );
 
   /** Roster: isang row bawat tao, maraming papel kada tao. */
-  const [crew, setCrew] = useState<{ personnel: string; roles: string[]; status: string }[]>(
-    roster && roster.length
-      ? roster.map((a) => ({ personnel: a.personnel, roles: a.roles, status: a.status }))
-      : [{ personnel: defaultPerson('Xyrus'), roles: [], status: 'Assigned' }]
+  // v7.5: walang nakalagay na pangalan hangga't walang pumipili. Dati, laging may "Xyrus"
+  // dito, kaya siya ang lumalabas na Lead at Team kahit wala pang na-assign.
+  const [crew, setCrew] = useState<CrewRow[]>(
+    (roster || []).map((a) => ({ personnel: a.personnel, roles: a.roles, status: a.status }))
   );
 
   const setCrewAt = (
@@ -6338,26 +6584,65 @@ seed?.pipeline ?? {
   const snapshot = JSON.stringify({ f, requested, agreed, pipeline, crew });
   const initialSnap = useRef(snapshot);
   const [draftAt, setDraftAt] = useState<number | null>(null);
+  /** Ang draft na may kasamang kopya ng record na pinanggalingan (v7.5). */
+  const draftNow = (): EventDraft => ({
+    ...JSON.parse(snapshot),
+    savedAt: Date.now(),
+    ...(existing ? { base: JSON.parse(initialSnap.current) } : {}),
+  });
 
   useEffect(() => {
     const d = readDraft(draftKey);
     if (!d) return;
-    setF((p) => ({ ...p, ...d.f }));
-    if (Array.isArray(d.requested)) setRequested(d.requested);
-    if (Array.isArray(d.agreed)) setAgreed(d.agreed);
-    if (d.pipeline) setPipeline((p) => ({ ...p, ...d.pipeline }));
-    if (Array.isArray(d.crew) && d.crew.length) setCrew(d.crew);
+    if (!existing) {
+      setF((p) => ({ ...p, ...d.f }));
+      if (Array.isArray(d.requested)) setRequested(d.requested);
+      if (Array.isArray(d.agreed)) setAgreed(d.agreed);
+      if (d.pipeline) setPipeline((p) => ({ ...p, ...d.pipeline }));
+      if (Array.isArray(d.crew)) setCrew(d.crew);
+      setDraftAt(d.savedAt);
+      return;
+    }
+    /**
+     * v7.5: ang BINAGO MO LANG ang ibinabalik sa isang umiiral na record. Dati, ang buong
+     * lumang form ang ipinapatong, kaya ang na-approve na ay bumabalik sa "For evaluation"
+     * at ang bagong venue ay napapalitan ng luma. Ang draft na walang kopya ng
+     * pinanggalingan (bago ang v7.5) ay pumupuno lang ng mga blangko.
+     */
+    const now = JSON.parse(initialSnap.current) as NonNullable<EventDraft['base']>;
+    const was = d.base;
+    const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+    const next = {
+      f: restoreDraft(now.f, d.f, was?.f) as typeof f,
+      requested: was && !same(d.requested, was.requested) ? d.requested : now.requested,
+      agreed: was && !same(d.agreed, was.agreed) ? d.agreed : now.agreed,
+      pipeline: was
+        ? (restoreDraft(now.pipeline, d.pipeline, was.pipeline) as Record<PipelineKey, PipelineState>)
+        : now.pipeline,
+      crew: was ? mergeCrew(was.crew, d.crew || [], now.crew) : now.crew,
+    };
+    // Ang status ay ibinabalik lang kung puwede pa mula sa kasalukuyang yugto.
+    if (!canMove(hand, existing.approval, classifyApproval(next.f.approvalStatus))) {
+      next.f.approvalStatus = now.f.approvalStatus;
+    }
+    if (same(next, now)) {
+      writeDraft(draftKey, null);
+      return;
+    }
+    setF(next.f);
+    setRequested(next.requested);
+    setAgreed(next.agreed);
+    setPipeline(next.pipeline);
+    setCrew(next.crew);
     setDraftAt(d.savedAt);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     if (snapshot === initialSnap.current) return;
-    const t = setTimeout(
-      () => writeDraft(draftKey, { ...JSON.parse(snapshot), savedAt: Date.now() }),
-      400
-    );
+    const t = setTimeout(() => writeDraft(draftKey, draftNow()), 400);
     return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snapshot, draftKey]);
 
   const discardDraft = () => {
@@ -6374,7 +6659,7 @@ seed?.pipeline ?? {
   const toggle = (list: string[], setList: (v: string[]) => void, svc: string) =>
     setList(list.includes(svc) ? list.filter((x) => x !== svc) : [...list, svc]);
 
-  const approvalKey = classifyApproval(f.approvalStatus);
+  const approvalKey = pastIntent ? PAST_STATUS[pastIntent] : classifyApproval(f.approvalStatus);
 
   /**
    * Tinanggihan / kinansela / inilipat → WALANG agreed volume. Walang
@@ -6438,7 +6723,9 @@ seed?.pipeline ?? {
   // FIX: dati, kasama rito ang "(authorisedNow && delGap.length > 0)" — kaya
   // bawat save ng aprubadong event na hindi pa naihahatid (pag-aprub ng DC,
   // pagdagdag ng crew, pag-tick ng step) ay hinaharang hangga't walang dahilan.
-  const reasonRequired = notApproved || capGap.length > 0;
+  // v7.5: ang approver ay hindi hinihingan ng dahilan para sa kulang na tao; sa AV team iyon.
+  const approving = !!existing && canDecide(role);
+  const reasonRequired = notApproved || (!approving && capGap.length > 0);
   /** Lampas na sa target at hindi pa naihahatid — paalala, hindi harang. */
   const lateNow =
     !!existing && authorisedNow && delGap.length > 0 && eventSLA(existing) === 'overdue';
@@ -6535,11 +6822,29 @@ seed?.pipeline ?? {
     };
   }, [pages]);
 
-  /** May kapareho na bang record ang bagong ito? */
-  const dupNow = useMemo(
-    () => (!existing && findDup ? findDup(f.title, f.eventDate) : null),
-    [existing, findDup, f.title, f.eventDate]
-  );
+  /**
+   * May kapareho na bang record? v7.5: kasama na ang umiiral na record kapag binago ang
+   * pamagat o petsa. Ang sigurado (same) ay hindi mase-save; ang malamang (likely) ay
+   * kailangang sabihing ibang event.
+   */
+  const dupNow = useMemo(() => {
+    if (!findDup || !f.title.trim()) return null;
+    if (existing && f.title === existing.title && f.eventDate === (existing.eventDate ? dayKey(existing.eventDate) : '')) {
+      return null;
+    }
+    return findDup({
+      id: existing?.id ?? '',
+      title: f.title,
+      client: f.client,
+      start: parseDate(f.eventDate),
+      end: parseDate(f.endDate),
+      refs: formRefsIn(f.remarks),
+      production: streamOfServices(requested) === 'production',
+    });
+  }, [existing, findDup, f.title, f.client, f.eventDate, f.endDate, f.remarks, requested]);
+  const [different, setDifferent] = useState('');
+  const dupSure = dupNow?.hit.level === 'same';
+  const dupAsk = !!dupNow && !dupSure && different !== dupNow.ev.id;
 
   /** Ilang araw tumatakbo ang event — pang-ipakita lang, isa pa rin ang bilang. */
   const spanDays = useMemo(() => {
@@ -6637,18 +6942,16 @@ seed?.pipeline ?? {
 
   // v6: ang triage ay para sa SRS II at sa admin lang — hindi na sa lahat ng AV staff.
   const inTriage = canTriage(role, existing) && (role === 'admin' || evaluator);
-  const canChangeApproval = (canDecide(role) || inTriage) && !frozen && !pastIntent;
-
-  /** Hindi maaaring lagdaan ng AV team ang sarili nilang request. */
-  const approvalOptions = useMemo<ApprovalKey[]>(
-    () =>
-      canDecide(role)
-        ? APPROVAL_ORDER
-        // Ayon sa PM, ang AV team ay NAGRERECOMMEND lamang. Hindi sila
-        // makakapagpadala nang diretso sa DC at hindi sila makaka-approve.
-        : APPROVAL_ORDER.filter((k) => k !== 'approved' && k !== 'for-approval'),
-    [role]
-  );
+  /** v7.5: nalipat na ang yugto habang nakabukas ang form. Buksan muna ulit bago magdesisyon. */
+  const movedOn = existing && latest && latest.approval !== existing.approval ? latest : null;
+  /**
+   * v7.5: ang mga puwedeng puntahan mula sa KASALUKUYANG yugto lang (workflow.ts).
+   * Dati, lahat ng status ang nasa listahan ng SRS at ng DC, kaya nakakapag-approve
+   * kahit hindi pa naeendorso.
+   */
+  const fromStatus = existing ? existing.approval : ('new' as const);
+  const canChangeApproval = movesFrom(hand, fromStatus).length > 0 && !frozen && !pastIntent && !movedOn;
+  const approvalOptions: ApprovalKey[] = pastIntent ? [PAST_STATUS[pastIntent]] : statusOptions(hand, fromStatus);
 
   /** Itinutulak na ba ito ngayon palabas ng triage papuntang DC? */
   const pushingUp =
@@ -6698,10 +7001,32 @@ seed?.pipeline ?? {
     return { target, late: !!target && today > target };
   }, [f.dateDelivered, pipeline.delivery, existing, slaFix, f.targetDate, previewTarget, today]);
 
+  /** v7.5: isang tao, isang hilera — ang nasa crew na ay wala na sa pagpipilian. */
+  const freePeople = personnelOptions().filter((n) => !crew.some((c) => c.personnel === n));
+  const answerServed = (yes: boolean) => {
+    setServed(yes);
+    setPipeline(
+      Object.fromEntries(
+        PIPELINE_STEPS.map((st) => [st.key, yes && st.key !== 'archiving' && st.key !== 'csm' ? 'done' : 'not-started'])
+      ) as Record<PipelineKey, PipelineState>
+    );
+  };
+  /** v7.5: baligtad na petsa, o lampas isang buwan (karaniwang maling buwan ang napili). */
+  const endProblem = f.endDate && f.eventDate && f.endDate < f.eventDate ? 'The end date is before the event date.' : '';
+  /** v7.5: may pangalan pero walang papel — dati, tahimik itong nawawala pagka-save. */
+  const noRole = crewWithoutRole(crew);
+  const dirty = snapshot !== initialSnap.current || !!letter;
+
   const canSave =
     !reasonMissing &&
     !submitting &&
     !frozen &&
+    !dupSure &&
+    !dupAsk &&
+    !endProblem &&
+    !noRole.length &&
+    !(askServed && served === null) &&
+    (!existing || dirty) &&
     // FIX: dati, puwedeng i-save habang pinapaliit pa ang larawan — walang sulat na naisasama.
     !letterBusy &&
     strayDelivered.length === 0 &&
@@ -6713,50 +7038,58 @@ seed?.pipeline ?? {
     }`;
   const lab = 'mb-1.5 block text-[11px] font-medium text-slate-900';
 
+  /** Ang laman ng form sa anyong ipinapadala. Iisang gawa para sa noong binuksan at sa ngayon. */
+  const fields = (): Record<string, string> => ({
+    ...f,
+    approvalStatus: APPROVAL_META[approvalKey].label,
+    lead: crew.find((c) => c.roles.length)?.personnel || f.lead,
+    team: crew.map((c) => c.personnel).filter(Boolean).join(', '),
+    requestedServices: requested.join(', '),
+    agreedServices: agreedEff.join(', '),
+    ...Object.fromEntries(
+      PIPELINE_STEPS.map((st) => [
+        stepField(st.key),
+        // Ang hindi applicable sa stream na ito ay N/A, hindi "not started" —
+        // kung hindi, hindi kailanman aabot sa 100% ang isang coverage.
+        applicableSteps.some((a) => a.key === st.key)
+          ? PIPELINE_META[pipeline[st.key]].label
+          : PIPELINE_META.na.label,
+      ])
+    ),
+  });
+  const opened = useRef<{ fields: Record<string, string>; crew: CrewRow[] } | null>(null);
+  if (!opened.current) opened.current = { fields: fields(), crew };
+
   const submit = () => {
     // Itabi muna ang form — kapag pumalya ang pag-save, dito ito babalikan.
-    writeDraft(draftKey, { ...JSON.parse(snapshot), savedAt: Date.now() });
-    const send = (
-      payload: Record<string, string>,
-      id: string | null,
-      roster: { personnel: string; roles: string[]; status: string }[]
-    ) => (pastIntent && onLogPast ? onLogPast(payload, roster, pastIntent) : onSubmit(payload, id, roster));
-    send(
-      {
-        ...f,
-        // v7.3: ang target na bago pa matapos ang event ay pinapalitan ng SLA target.
-        targetDate: slaFix || f.targetDate,
-        _draftKey: draftKey,
-        _ref: prefill?.id ?? '',
-        lead: crew.find((c) => c.roles.length)?.personnel || f.lead,
-        team: crew.map((c) => c.personnel).filter(Boolean).join(', '),
-        requestedServices: requested.join(', '),
-        agreedServices: agreedEff.join(', '),
-        // v7.3.3: ipinapadala lang kapag may babaguhin sa talaan ng naihatid.
-        ...(deliveredPatch !== undefined ? { deliveredServices: deliveredPatch } : {}),
-        reopen: reopen ? 'yes' : '',
-        requestLetter: letter ? JSON.stringify(letter) : '',
-        ...Object.fromEntries(
-          PIPELINE_STEPS.map((st) => [
-            stepField(st.key),
-            // Ang hindi applicable sa stream na ito ay N/A, hindi "not started" —
-            // kung hindi, hindi kailanman aabot sa 100% ang isang coverage.
-            applicableSteps.some((a) => a.key === st.key)
-              ? PIPELINE_META[pipeline[st.key]].label
-              : PIPELINE_META.na.label,
-          ])
-        ),
-      },
-      existing?.id ?? null,
-      crew.filter((c) => c.personnel && c.roles.length)
-    );
+    writeDraft(draftKey, draftNow());
+    const payload: Record<string, string> = {
+      ...fields(),
+      // v7.3: ang target na bago pa matapos ang event ay pinapalitan ng SLA target.
+      targetDate: slaFix || f.targetDate,
+      _draftKey: draftKey,
+      _ref: prefill?.id ?? '',
+      // v7.3.3: ipinapadala lang kapag may babaguhin sa talaan ng naihatid.
+      ...(deliveredPatch !== undefined ? { deliveredServices: deliveredPatch } : {}),
+      reopen: reopen ? 'yes' : '',
+      requestLetter: letter ? JSON.stringify(letter) : '',
+    };
+    const rows = crew.filter((c) => c.personnel && c.roles.length);
+    if (pastIntent && onLogPast) onLogPast(payload, rows, pastIntent);
+    else onSubmit(payload, existing?.id ?? null, rows, existing ? { ...opened.current!, record: existing } : undefined);
   };
 
   return (
-    <div className="no-print fixed inset-0 z-[95] flex items-start justify-center overflow-y-auto px-3 py-[3vh] md:px-4 md:py-[5vh]">
+    <div className="av-evm no-print fixed inset-0 z-[95] flex items-start justify-center overflow-y-auto px-3 py-[3vh] md:px-4 md:py-[5vh]">
       <div className="fixed inset-0 bg-slate-900/50 animate-fadein" onClick={onClose} />
-      <div className="av-float animate-riseup relative w-full max-w-4xl bg-white" style={{ border: '1px solid var(--rule)' }}>
-        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+      <div
+        className="av-float animate-riseup relative w-full max-w-4xl bg-white"
+        style={{ border: '1px solid var(--rule)' }}
+        role="dialog"
+        aria-modal="true"
+        aria-label={existing ? existing.title || existing.id : 'New event request'}
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-6 py-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="truncate text-base font-semibold tracking-tight text-slate-900">
@@ -6770,53 +7103,108 @@ seed?.pipeline ?? {
               PM-CRPD-AV-08-04 Rev 7
             </p>
           </div>
-          <button onClick={onClose} className="shrink-0 text-slate-900 hover:text-slate-900">
-            ✕
+          <button type="button" onClick={onClose} aria-label="Close" className="av-iconbtn sm inline-flex shrink-0">
+            <Icon name="close" size={16} />
           </button>
         </div>
 
-        <div className="max-h-[70vh] overflow-y-auto custom-scrollbar">
-          {pastIntent && (
+        <div className="av-evm-body max-h-[70vh] overflow-y-auto custom-scrollbar">
+          {movedOn && (
+            <div className="mx-6 mt-5">
+              <Notice tone="warn">
+                <b>This request moved while you had it open.</b> It is now “{APPROVAL_META[movedOn.approval].label}”. Close
+                this window and open it again before you change the status.
+              </Notice>
+            </div>
+          )}
+          {existing && approvalOnly && onDecide && (
+            <div className="mx-6 mt-5">
+              <DecisionBar
+                ev={movedOn || existing}
+                role={role}
+                evaluator={evaluator}
+                canNote={canNote}
+                onDecide={(to, o) => onDecide(movedOn || existing, to, o)}
+              />
+            </div>
+          )}
+          {askServed && (
+            <div className="mx-6 mt-5 rounded-[12px] border border-[var(--rule)] bg-[var(--tint-blue)] px-4 py-3">
+              <p className="av-note">
+                <b>This event has already happened.</b> Was the output delivered to the client?
+              </p>
+              <div className="av-seg mt-2.5" role="group" aria-label="Was it delivered?">
+                <button type="button" data-on={served === true ? '1' : '0'} aria-pressed={served === true} onClick={() => answerServed(true)}>
+                  Yes, delivered
+                </button>
+                <button type="button" data-on={served === false ? '1' : '0'} aria-pressed={served === false} onClick={() => answerServed(false)}>
+                  Not yet
+                </button>
+              </div>
+              {served !== null && (
+                <p className="av-note av-dim mt-2">
+                  {served
+                    ? 'One record is saved, already delivered. DMC transfer and the CSM form stay as separate steps.'
+                    : `It goes through evaluation, ${supervisorName()} and the Division Chief, then to the production board.`}
+                </p>
+              )}
+            </div>
+          )}
+          {pastIntent && pastIntent !== 'done' && (
             <div className="mx-6 mt-5 rounded-[12px] border border-[var(--rule)] bg-[var(--tint-blue)] px-4 py-3">
               <p className="av-note">
                 <b>
-                  {pastIntent === 'done'
-                    ? 'Logging a finished request from the online form.'
-                    : pastIntent === 'approved'
-                    ? 'Logging a request already approved outside AV Nexus.'
-                    : pastIntent === 'declined'
-                    ? 'Logging a request the Division Chief declined.'
+                  {pastIntent === 'declined'
+                    ? 'Logging a past request that was not approved.'
                     : 'Logging a request the requesting office cancelled.'}
                 </b>{' '}
-                {pastIntent === 'done'
-                  ? 'It goes straight to Delivered — not to triage. DMC transfer and the CSM form stay as separate steps on the production board.'
-                  : pastIntent === 'approved'
-                  ? 'It goes straight to production — not to triage. No approval email is sent.'
-                  : 'It is recorded with its reason, not sent to triage.'}
+                It is recorded with its reason and does not go through the approval chain.
               </p>
             </div>
           )}
-          {!existing && dupNow && (
-            <div
-              className="mx-6 mt-5 rounded-[12px] border px-4 py-3"
-              style={{ borderColor: 'rgba(176,122,0,.45)', background: 'var(--tint-amber)' }}
-            >
-              <p className="av-note">
-                <b>This may already be in AV Nexus:</b> “{dupNow.title}” — {dupNow.id},{' '}
-                {APPROVAL_META[dupNow.approval].label}, {dateSpan(dupNow.eventDate, dupNow.endDate)}. Save only if this
-                is a different event.
-              </p>
-              {onOpenExisting && (
-                <button type="button" className="av-btn-ghost mt-2 text-[13px]" onClick={() => onOpenExisting(dupNow)}>
-                  Open {dupNow.id} instead
-                </button>
-              )}
+          {dupNow && (
+            <div className="mx-6 mt-5">
+              <Notice tone={dupSure ? 'bad' : 'warn'}>
+                <p>
+                  <b>{dupSure ? 'This request is already in AV Nexus.' : 'This may already be in AV Nexus.'}</b>{' '}
+                  “{dupNow.ev.title}” ({isLocalId(dupNow.ev.id) ? 'still saving' : dupNow.ev.id}),{' '}
+                  {APPROVAL_META[dupNow.ev.approval].label.toLowerCase()}, {dateSpan(dupNow.ev.eventDate, dupNow.ev.endDate)}:{' '}
+                  {dupNow.hit.why}.{' '}
+                  {dupSure
+                    ? 'One request has one record, so this one cannot be saved. If it is a different event, give it a more specific title.'
+                    : 'Check it first, so nothing is counted twice.'}
+                </p>
+                <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-2">
+                  {onOpenExisting && !isLocalId(dupNow.ev.id) && (
+                    <button
+                      type="button"
+                      className="av-btn-ghost text-[13px]"
+                      onClick={() => {
+                        if (!existing) writeDraft(draftKey, null);
+                        onOpenExisting(dupNow.ev);
+                      }}
+                    >
+                      Open {dupNow.ev.id} instead
+                    </button>
+                  )}
+                  {!dupSure && (
+                    <label className="av-toggle">
+                      <input
+                        type="checkbox"
+                        checked={different === dupNow.ev.id}
+                        onChange={(e) => setDifferent(e.target.checked ? dupNow.ev.id : '')}
+                      />
+                      This is a different event
+                    </label>
+                  )}
+                </div>
+              </Notice>
             </div>
           )}
           {draftAt && (
             <div className="mx-6 mt-5 flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-blue-200 bg-blue-50 px-4 py-3">
               <p className="av-note min-w-0 flex-1" style={{ color: '#1E3A8A' }}>
-                <b>Restored your unsaved draft</b> from{' '}
+                <b>{existing ? 'Restored the changes you had not saved' : 'Restored your unsaved draft'}</b> from{' '}
                 {new Date(draftAt).toLocaleString('en-PH', {
                   month: 'short',
                   day: 'numeric',
@@ -6872,7 +7260,7 @@ seed?.pipeline ?? {
                 value={f.title}
                 onChange={(e) => set('title', e.target.value)}
                 placeholder="NAST Scientific Meeting"
-                autoFocus
+                autoFocus={!window.matchMedia?.('(pointer: coarse)').matches}
               />
             </div>
 
@@ -6912,8 +7300,20 @@ seed?.pipeline ?? {
                 type="date"
                 className={field}
                 value={f.endDate}
+                min={f.eventDate || undefined}
                 onChange={(e) => set('endDate', e.target.value)}
               />
+              {endProblem ? (
+                <p className="av-note mt-1" style={{ color: 'var(--refused)' }}>
+                  {endProblem}
+                </p>
+              ) : (
+                spanDays > 31 && (
+                  <p className="av-note mt-1" style={{ color: 'var(--waiting)' }}>
+                    That is a {spanDays}-day event. Check the month of the end date: the target date is counted from it.
+                  </p>
+                )
+              )}
             </div>
 
             <div>
@@ -7103,7 +7503,8 @@ seed?.pipeline ?? {
                           onChange={() => {
                             const on = requested.includes(svc);
                             toggle(requested, setRequested, svc);
-                            if (on) setAgreed((prev) => prev.filter((x) => x !== svc));
+                            // v7.5: kasama na agad sa Agreed; alisin na lang ang hindi kaya.
+                            setAgreed((prev) => (on ? prev.filter((x) => x !== svc) : prev.includes(svc) ? prev : [...prev, svc]));
                           }}
                         />
                         {svc}
@@ -7220,9 +7621,8 @@ seed?.pipeline ?? {
                 </p>
                 {pushingUp && !f.approvalRemarks.trim() && (
                   <p className="mt-2 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
-                    You are about to send this to the Division Chief with no
-                    recommendation. It will still go through, but he will be deciding
-                    blind on AV capacity.
+                    There is no recommendation yet. It can still be sent, but {supervisorName()} and the Division Chief
+                    will not see whether the AV team has the people for it.
                   </p>
                 )}
               </div>
@@ -7242,33 +7642,21 @@ seed?.pipeline ?? {
                       <option key={k}>{APPROVAL_META[k].label}</option>
                     ))}
                   </select>
-                  {!canChangeApproval && !pastIntent && (
-                    <p className="mt-1 text-[10px] leading-relaxed text-slate-400">
-                      This request has left AV evaluation, so only the Division Chief and
-                      the Supervising SRS can change it. Send them the approval email
-                      instead.
-                    </p>
+                  {existing && !canChangeApproval && !movedOn && (
+                    <p className="av-note av-dim mt-1">{whyLocked(hand, existing.approval, supervisorName())}</p>
                   )}
                   {canChangeApproval && inTriage && (
-                    <p className="mt-1 text-[10px] leading-relaxed text-purple-600">
-                      SRS II assessment stage. Set the agreed volume and the
-                      recommendation, then move this to{' '}
-                      <b>{APPROVAL_META['for-endorsement'].label}</b> — that emails the
-                      Supervising SRS, who forwards it to the Division Chief. Per the PM,
-                      the AV team recommends; it does not approve.
+                    <p className="av-note av-dim mt-1">
+                      Set the agreed volume and the recommendation, then choose{' '}
+                      <b>{APPROVAL_META['for-endorsement'].label}</b>. {supervisorName()} gets an email and endorses it to
+                      the Division Chief. The AV team recommends; it does not approve.
                     </p>
                   )}
-                  {existing &&
-                    APPROVAL_META[approvalKey].live &&
-                    approvalKey !== 'approved' &&
-                    approvalKey !== 'for-evaluation' && (
-                      <button
-                        onClick={() => onNotify(existing.id)}
-                        className="mt-2 w-full rounded-lg border border-blue-300 px-3 py-1.5 text-[10px] font-bold text-blue-600 transition-colors hover:bg-blue-50"
-                      >
-                        Send approval email
-                      </button>
-                    )}
+                  {existing && (existing.approval === 'for-endorsement' || existing.approval === 'for-approval') && (
+                    <button type="button" onClick={() => onNotify(existing.id)} className="av-btn-ghost mt-2 w-full justify-center text-[13px]">
+                      Send the email to {existing.approval === 'for-endorsement' ? supervisorName() : 'the Division Chief'} again
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -7320,16 +7708,22 @@ seed?.pipeline ?? {
                       One person may hold several roles. Each role is counted separately in the IPCR.
                     </p>
                   </div>
-                  <button
-                    onClick={() =>
-                      setCrew((prev) => [...prev, { personnel: defaultPerson('Marx'), roles: [], status: 'Assigned' }])
-                    }
-                    className="rounded border border-slate-200 px-2.5 py-1 text-[11px] text-slate-500 transition-colors hover:border-slate-300 hover:text-slate-800"
-                  >
-                    Add person
-                  </button>
+                  {!approvalOnly && !readOnly && freePeople.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setCrew((prev) => [...prev, { personnel: freePeople[0], roles: [], status: 'Assigned' }])}
+                      className="av-btn-ghost shrink-0 text-[13px]"
+                    >
+                      Add person
+                    </button>
+                  )}
                 </div>
 
+                {!crew.length && (
+                  <p className="av-note av-dim rounded-[9px] border border-dashed border-[var(--rule)] px-3 py-4 text-center">
+                    No crew yet.{!approvalOnly && !readOnly ? ' Add each person once you know who is going.' : ''}
+                  </p>
+                )}
                 <div className="space-y-2">
                   {crew.map((c, i) => (
                     <div key={i} className="rounded border border-slate-200 bg-slate-50 p-3">
@@ -7339,9 +7733,11 @@ seed?.pipeline ?? {
                           onChange={(e) => setCrewAt(i, { personnel: e.target.value })}
                           className="rounded border border-slate-200 bg-white px-2 py-1 text-[12px] font-medium text-slate-700 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                         >
-                          {personnelOptions(c.personnel).map((n) => (
-                            <option key={n}>{n}</option>
-                          ))}
+                          {personnelOptions(c.personnel)
+                            .filter((n) => n === c.personnel || freePeople.includes(n))
+                            .map((n) => (
+                              <option key={n}>{n}</option>
+                            ))}
                         </select>
                         <select
                           value={c.status}
@@ -7352,11 +7748,15 @@ seed?.pipeline ?? {
                             <option key={n}>{n}</option>
                           ))}
                         </select>
-                        <span className="ml-auto font-mono text-[11px] text-slate-400">
-                          {c.roles.length} role{c.roles.length === 1 ? '' : 's'}
+                        <span
+                          className="ml-auto font-mono text-[11px] text-slate-400"
+                          style={c.roles.length ? undefined : { color: 'var(--waiting)' }}
+                        >
+                          {c.roles.length ? `${c.roles.length} role${c.roles.length === 1 ? '' : 's'}` : 'Pick a role'}
                         </span>
-                        {crew.length > 1 && (
+                        {!approvalOnly && !readOnly && (
                           <button
+                            type="button"
                             onClick={() => setCrew((prev) => prev.filter((_, j) => j !== i))}
                             className="text-[12px] text-slate-400 transition-colors hover:text-red-600"
                             aria-label="Remove person"
@@ -7390,18 +7790,19 @@ seed?.pipeline ?? {
               </div>
 
               {existing && (
-                <p className="mt-3 font-mono text-[10px] text-slate-400">
-                  {existing.endorsedBy
-                    ? `Endorsed by ${existing.endorsedBy}${
-                        existing.dateEndorsed ? ` · ${fmtDate(existing.dateEndorsed)}` : ''
-                      }`
-                    : 'Not yet endorsed'}
-                  {' — '}
-                  {existing.approvedBy
-                    ? `Approved by ${existing.approvedBy}${
-                        existing.dateApproved ? ` · ${fmtDate(existing.dateApproved)}` : ''
-                      }`
-                    : 'not yet approved'}
+                <p className="av-note av-dim mt-3">
+                  {existing.approval === 'declined'
+                    ? `${declinedText(existing)}.`
+                    : [
+                        existing.endorsedBy || existing.dateEndorsed
+                          ? `Endorsed by ${existing.endorsedBy || supervisorName()}${existing.dateEndorsed ? `, ${fmtDate(existing.dateEndorsed)}` : ''}.`
+                          : 'No endorsement on record.',
+                        existing.approvedBy || existing.dateApproved
+                          ? `Approved by ${existing.approvedBy || 'the Division Chief'}${existing.dateApproved ? `, ${fmtDate(existing.dateApproved)}` : ''}.`
+                          : isAuthorised(existing)
+                          ? 'Logged as approved after the event.'
+                          : 'Not yet approved.',
+                      ].join(' ')}
                 </p>
               )}
 
@@ -7412,11 +7813,14 @@ seed?.pipeline ?? {
                     {existing.history
                       .slice()
                       .reverse()
-                      .map((line, i) => (
-                        <p key={i} className="font-mono text-[10px] leading-relaxed text-slate-400">
-                          {line}
-                        </p>
-                      ))}
+                      .map((line, i) => {
+                        const l = plainLog(line, callName);
+                        return (
+                          <p key={i} className="av-note av-dim">
+                            <span className="font-mono">{l.when}</span> {l.text}
+                          </p>
+                        );
+                      })}
                   </div>
                 </div>
               )}
@@ -7428,7 +7832,7 @@ seed?.pipeline ?? {
                       <span className="text-red-600">
                         Reason * —{' '}
                         {notApproved
-                          ? `required when ${APPROVAL_META[approvalKey].label}`
+                          ? `required when ${APPROVAL_META[approvalKey].label.toLowerCase()}`
                           : 'required when requested services were not agreed'}
                       </span>
                     ) : (
@@ -7678,7 +8082,17 @@ seed?.pipeline ?? {
                 ? `View only — requests under evaluation are handled by ${evaluatorLabel()}.`
                 : `View only — this event belongs to ${existing?.createdBy || 'someone else'}.`
               : approvalOnly
-              ? 'You may approve or decline. Editing the record is done by its owner.'
+              ? 'Your decision is at the top of this window. The record itself is edited by the AV team.'
+              : dupSure && dupNow
+              ? `Already in AV Nexus as ${dupNow.ev.id}. Open that record instead.`
+              : dupAsk
+              ? 'Tick “This is a different event” at the top if this is not the same request.'
+              : askServed && served === null
+              ? 'Choose at the top whether the output was already delivered.'
+              : endProblem
+              ? endProblem
+              : noRole.length
+              ? `Pick a role for ${noRole.join(' and ')}, or remove ${noRole.length === 1 ? 'the name' : 'the names'}.`
               : strayDelivered.length > 0
               ? `Marked delivered but never agreed: ${strayDelivered.join(', ')}. Tick them under Pinangako first.`
               : missingFields.length > 0
@@ -7690,9 +8104,13 @@ seed?.pipeline ?? {
               : letterBusy
               ? 'Wait — the request letter is still being prepared.'
               : pastIntent
-              ? 'Saved straight to the Events sheet as a past record. It skips triage and no approval email is sent.'
+              ? 'Saved as one finished record. No approval email is sent.'
+              : existing && !dirty
+              ? 'Nothing has been changed yet.'
               : pushingUp
-              ? 'Saving will email the Supervising SRS with your recommendation and a schedule-conflict scan.'
+              ? `Saving will email ${supervisorName()} with your recommendation and a schedule-conflict scan.`
+              : existing
+              ? 'Only what you changed is saved.'
               : 'Saved directly to the Events sheet.'}
           </p>
           <div className="flex gap-2">
@@ -7700,25 +8118,25 @@ seed?.pipeline ?? {
               onClick={onClose}
               className="av-btn-ghost"
             >
-              Cancel
+              {approvalOnly || readOnly ? 'Close' : 'Cancel'}
             </button>
-            <button
-              disabled={!canSave}
-              onClick={submit}
-              className="av-btn disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {submitting
-                ? 'Saving…'
-                : approvalOnly
-                ? 'Record decision'
-                : pastIntent
-                ? PAST_LABEL[pastIntent]
-                : pushingUp
-                ? 'Send to Supervising SRS'
-                : existing
-                ? 'Save changes'
-                : 'Create event'}
-            </button>
+            {!approvalOnly && !readOnly && (
+              <button
+                disabled={!canSave}
+                onClick={submit}
+                className="av-btn disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {submitting
+                  ? 'Saving…'
+                  : pastIntent
+                  ? PAST_LABEL[pastIntent]
+                  : pushingUp
+                  ? `Send to ${supervisorName()}`
+                  : existing
+                  ? 'Save changes'
+                  : 'Create event'}
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -8100,12 +8518,18 @@ function ScheduleConflictPanel({
     });
     const days = Array.from(byDay.entries())
       .filter(([, list]) => list.length > 1)
-      .map(([day, list]) => ({
-        day,
-        list,
-        needed: list.length * CREW_PER_EVENT,
-        short: Math.max(0, list.length * CREW_PER_EVENT - crewOnHand()),
-      }))
+      .map(([day, list]) => {
+        const [y, m, dd] = day.split('-').map(Number);
+        // v7.5: ang dami ng tao sa MISMONG araw na iyon, hindi ang dami ngayon.
+        const had = crewOnHand(new Date(y, m - 1, dd));
+        return {
+          day,
+          list,
+          had,
+          needed: list.length * CREW_PER_EVENT,
+          short: Math.max(0, list.length * CREW_PER_EVENT - had),
+        };
+      })
       .sort((a, b) => (a.day < b.day ? 1 : -1));
     const scheduled = new Set<string>();
     byDay.forEach((list) => list.forEach((e) => scheduled.add(e.id)));
@@ -8121,8 +8545,15 @@ function ScheduleConflictPanel({
       affected: affected.size,
       shortDays: days.filter((d) => d.short > 0).length,
       notCommitted,
+      size: teamSizeText(
+        PEOPLE,
+        Array.from(byDay.keys()).map((k) => {
+          const [y, m, dd] = k.split('-').map(Number);
+          return new Date(y, m - 1, dd);
+        })
+      ),
     };
-  }, [events, range, TEAM.length, CREW_PER_EVENT]);
+  }, [events, range, PEOPLE, CREW_PER_EVENT]);
 
   if (data.daysWithWork === 0) {
     return (
@@ -8155,7 +8586,7 @@ function ScheduleConflictPanel({
           {
             k: 'Days short of staff',
             v: data.shortDays,
-            s: `Needed more than our ${crewOnHand()} people`,
+            s: `Needed more than our ${data.size} people`,
             tone: data.shortDays ? 'bad' : 'ok',
           },
           {
@@ -8172,8 +8603,8 @@ function ScheduleConflictPanel({
           <b>In plain words:</b> {data.affected} of {data.scheduled} event
           {data.scheduled === 1 ? '' : 's'} fell on a day with another event ({data.days.length}{' '}
           double-booked day{data.days.length === 1 ? '' : 's'}). One event usually needs about{' '}
-          {CREW_PER_EVENT} people, and the section has {crewOnHand()}. On {data.shortDays} of those days we
-          needed more people than we have, and {data.notCommitted} requested service
+          {CREW_PER_EVENT} people, and the section had {data.size} in this period. On {data.shortDays} of those days we
+          needed more people than we had, and {data.notCommitted} requested service
           {data.notCommitted === 1 ? '' : 's'} could not be committed.{' '}
           <span className="av-dim">This is the basis for asking for more AV personnel.</span>
         </p>
@@ -8203,7 +8634,7 @@ function ScheduleConflictPanel({
                     ))}
                   </td>
                   <td className="num whitespace-nowrap">
-                    {d.needed} of {crewOnHand()}
+                    {d.needed}, we had {d.had}
                   </td>
                   <td className="num">
                     {d.short > 0 ? (
@@ -8313,7 +8744,7 @@ function splitMulti(v: string): string[] {
 }
 
 /** Tinitingnan ang bawat hilera bago pa man ito maipadala. */
-function validateImport(rows: string[][]): { rows: ImportRow[]; headerError: string } {
+function validateImport(rows: string[][], events: AVEvent[] = []): { rows: ImportRow[]; headerError: string } {
   if (!rows.length) return { rows: [], headerError: 'The file is empty.' };
 
   const head = rows[0].map((h) => h.trim().toLowerCase());
@@ -8333,6 +8764,11 @@ function validateImport(rows: string[][]): { rows: ImportRow[]; headerError: str
 
   const known = new Set(SERVICE_CATALOG.map((x) => x.toLowerCase()));
   const tiers = new Set((CLIENT_TIERS as readonly string[]).map((x) => x.toLowerCase()));
+  // v7.5: pamagat + petsa, laban sa sheet at sa mga naunang hilera ng parehong file.
+  const taken = new Map<string, string>();
+  events
+    .filter((e) => e.approval !== 'cancelled' && e.approval !== 'rescheduled' && e.approval !== 'declined')
+    .forEach((e) => e.eventDate && taken.set(`${normTitle(e.title)}|${dayKey(e.eventDate)}`, e.id));
 
   return {
     headerError: '',
@@ -8379,6 +8815,17 @@ function validateImport(rows: string[][]): { rows: ImportRow[]; headerError: str
         errors.push(`A reason is required when the status is ${APPROVAL_META[key].label}`);
       }
 
+      // v7.5: ang import ay para sa tapos na, at isang record lang bawat event.
+      const stop = ev ? importStop(key, parseDate(end || ev), new Date()) : '';
+      if (stop) errors.push(stop);
+      if (ev && end && end < ev) errors.push('End date is before the event date');
+      if (title && ev) {
+        const k = `${normTitle(title)}|${ev}`;
+        const there = taken.get(k);
+        if (there) errors.push(`Already on record: ${there}`);
+        else taken.set(k, `line ${i + 2} of this file`);
+      }
+
       const tier = g('Client Tier');
       if (tier && !tiers.has(tier.toLowerCase())) {
         warnings.push('Client tier not recognised, will fall back to Other / External');
@@ -8414,10 +8861,13 @@ function validateImport(rows: string[][]): { rows: ImportRow[]; headerError: str
 }
 
 function ImportModal({
+  events,
   onClose,
   onImport,
   submitting,
 }: {
+  /** v7.5: para makita agad kung alin ang nasa sheet na. */
+  events: AVEvent[];
   onClose: () => void;
   onImport: (rows: Record<string, string>[]) => void;
   submitting: boolean;
@@ -8436,10 +8886,10 @@ function ImportModal({
   const read = useCallback((text: string) => {
     setRaw(text);
     setTouched(true);
-    const out = validateImport(parseCSV(text));
+    const out = validateImport(parseCSV(text), events);
     setHeaderError(out.headerError);
     setParsed(out.rows);
-  }, []);
+  }, [events]);
 
   const good = parsed.filter((r) => r.errors.length === 0);
   const bad = parsed.filter((r) => r.errors.length > 0);
@@ -8762,7 +9212,10 @@ function KioskMode({
       {/* slide body */}
       <div key={slide} className="animate-fadein flex-1 overflow-hidden px-6 py-6 md:px-10 md:py-8">
         {slide === 0 && (
-          <div className="grid h-full grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-4">
+          <div
+            className="grid h-full grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-[repeat(var(--n),minmax(0,1fr))]"
+            style={{ '--n': TEAM.length <= 4 ? TEAM.length : TEAM.length <= 6 ? 3 : TEAM.length <= 8 ? 4 : 5 } as React.CSSProperties}
+          >
             {TEAM.map((m) => {
               const act = latestActivityFor(m.name, coverages, outputs);
               const w = workload.find((x) => x.name === m.name);
@@ -8772,9 +9225,7 @@ function KioskMode({
                   className="av-card flex flex-col p-8"
                 >
                   <div className="mb-6 flex items-center gap-5">
-                    <div className="h-20 w-20 shrink-0 overflow-hidden rounded-full border-2 border-blue-300">
-                      <Avatar name={m.name} image={m.image} className="h-full w-full object-cover text-2xl" />
-                    </div>
+                    <Avatar name={m.name} className="h-20 w-20 text-3xl" />
                     <div>
                       <p className="text-3xl font-black uppercase tracking-wider text-slate-900">
                         {m.name}
@@ -9325,14 +9776,12 @@ function CommandPalette({ commands, onClose }: { commands: Cmd[]; onClose: () =>
 
 function PersonnelDrawer({
   name,
-  image,
   records,
   tasks = [],
   onClose,
   onGenerateIPCR,
 }: {
   name: string;
-  image: string;
   records: Coverage[];
   tasks?: CrewTask[];
   onClose: () => void;
@@ -9361,9 +9810,7 @@ function PersonnelDrawer({
       <div className="absolute inset-0 bg-slate-900/50 animate-fadein" onClick={onClose} />
       <aside className="relative flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl animate-slidein">
         <div className="flex items-center gap-4 border-b border-slate-200 p-6">
-          <div className="h-16 w-16 shrink-0 overflow-hidden rounded-full border-2 border-blue-400">
-            <Avatar name={name} image={image} className="h-full w-full object-cover text-lg" />
-          </div>
+          <Avatar name={name} className="h-14 w-14 text-xl" />
           <div className="min-w-0 flex-1">
             <h3 className="truncate text-lg font-semibold tracking-tight text-slate-900">
               {OFFICIAL[name]?.fullName || name}
@@ -9470,10 +9917,13 @@ function PersonnelDrawer({
 }
 
 type ViewKey =
+  | 'work' | 'tracker' | 'team'
   | 'portfolio' | 'events' | 'gatepass' | 'pulse'
   | 'requests' | 'production' | 'compliance' | 'reports' | 'accomplishments';
 
 const VIEWS: { key: ViewKey; label: string; hint: string }[] = [
+  { key: 'work',       label: 'My work',    hint: 'What needs you now, made for the phone' },
+  { key: 'tracker',    label: 'Tracker',    hint: 'Where every request is, who has it, and how long it has waited' },
   { key: 'portfolio',  label: 'Services',   hint: 'Public-facing AV services page' },
   { key: 'events',     label: 'Events',     hint: 'PM workflow — assessment, endorsement, approval, production' },
   { key: 'gatepass',   label: 'Gate Pass',  hint: 'Equipment releasing and inventory' },
@@ -9483,6 +9933,7 @@ const VIEWS: { key: ViewKey; label: string; hint: string }[] = [
   { key: 'accomplishments', label: 'Accomplishments', hint: 'Monthly AV services against target' },
   { key: 'reports',    label: 'Reports',    hint: 'IPCR and MOV generator' },
   { key: 'requests',   label: 'Register',   hint: 'Legacy request register' },
+  { key: 'team',       label: 'Team',       hint: 'Who is on the AV team, and who can sign in' },
 ];
 
 /* ------------------------------------------------------- BACKGROUND SAVE -- */
@@ -9551,6 +10002,130 @@ function eventFromForm(
   };
 }
 
+/**
+ * v7.5: ang record sa anyong ipinapadala sa server, para maikumpara ang laman noong
+ * binuksan ang form, ang laman ngayon, at ang nasa sheet na.
+ */
+function fieldsOf(ev: AVEvent): Record<string, string> {
+  const day = (d: Date | null) => (d ? dayKey(d) : '');
+  return {
+    title: ev.title,
+    client: ev.client,
+    clientType: ev.clientType,
+    venue: ev.venue,
+    dateRequested: day(ev.dateRequested),
+    eventDate: day(ev.eventDate),
+    endDate: day(ev.endDate),
+    requestedServices: ev.requested.join(', '),
+    agreedServices: ev.agreed.join(', '),
+    deliveredServices: ev.delivered.join(', '),
+    reason: ev.reason,
+    approvalStatus: SERVER_STATUS[ev.approval],
+    approvalRemarks: ev.approvalRemarks,
+    leadPersonnel: ev.lead,
+    team: ev.team,
+    clientTier: ev.clientTier,
+    urgentNote: ev.urgentNote,
+    targetDate: day(ev.targetDate),
+    dateDelivered: day(ev.dateDelivered),
+    csm: ev.csm ? String(ev.csm) : '',
+    link: ev.link,
+    remarks: ev.remarks,
+    ...Object.fromEntries(PIPELINE_STEPS.map((st) => [stepField(st.key), PIPELINE_META[ev.pipeline[st.key]].label])),
+  };
+}
+
+/** Aling bahagi ng AVEvent ang bawat field ng server. Ang status at ang mga hakbang ay hiwalay. */
+const FIELD_PROP: Record<string, keyof AVEvent> = {
+  title: 'title', client: 'client', clientType: 'clientType', venue: 'venue', dateRequested: 'dateRequested',
+  eventDate: 'eventDate', endDate: 'endDate', requestedServices: 'requested', agreedServices: 'agreed',
+  deliveredServices: 'delivered', reason: 'reason', approvalRemarks: 'approvalRemarks', priority: 'priority',
+  leadPersonnel: 'lead', team: 'team', clientTier: 'clientTier', urgentNote: 'urgentNote', targetDate: 'targetDate',
+  dateDelivered: 'dateDelivered', csm: 'csm', link: 'link', remarks: 'remarks',
+};
+
+const FIELD_LABEL: Record<string, string> = {
+  title: 'Event title', client: 'Client', clientType: 'Client type', venue: 'Venue', dateRequested: 'Date requested',
+  eventDate: 'Event date', endDate: 'End date', requestedServices: 'Requested services', agreedServices: 'Agreed volume',
+  deliveredServices: 'Delivered services', reason: 'Reason', approvalStatus: 'Status', approvalRemarks: 'AV Team recommendation',
+  clientTier: 'Client priority', urgentNote: 'Urgent override', targetDate: 'Target date', dateDelivered: 'Date served',
+  csm: 'CSM rating', link: 'Output link', remarks: 'Remarks',
+};
+function fieldLabel(k: string): string {
+  return FIELD_LABEL[k] || PIPELINE_STEPS.find((st) => stepField(st.key) === k)?.label || k;
+}
+
+/**
+ * v7.5: ang pinakabagong record + ang binago ko lang. Dati, ang buong lumang form ang
+ * ipinapakita pagka-save, kaya parang bumabalik ang binago ng iba.
+ */
+function withChanges(base: AVEvent, mine: AVEvent, keys: string[]): AVEvent {
+  const out: AVEvent = { ...base, pipeline: { ...base.pipeline } };
+  keys.forEach((k) => {
+    const step = PIPELINE_STEPS.find((st) => stepField(st.key) === k);
+    const prop = FIELD_PROP[k];
+    if (step) out.pipeline[step.key] = mine.pipeline[step.key];
+    else if (k === 'approvalStatus') Object.assign(out, { approval: mine.approval, approvalRaw: mine.approvalRaw });
+    else if (prop) Object.assign(out, { [prop]: mine[prop] });
+  });
+  return out;
+}
+
+/** Ang record sa anyong tinitingnan ng workflow.ts. */
+function chainOf(ev: AVEvent): ChainRecord {
+  return {
+    status: ev.approval,
+    endorsedBy: ev.endorsedBy,
+    endorsedOn: ev.dateEndorsed,
+    approvedBy: ev.approvedBy,
+    eventEnd: ev.endDate || ev.eventDate,
+    history: ev.history,
+  };
+}
+
+/** v7.5: sino talaga ang tumanggi. Dati, "by the Division Chief" ang nakasulat kahit ang SRS o ang AV team. */
+function declinedText(ev: AVEvent): string {
+  const by = whoDeclined(chainOf(ev), isSrsName);
+  if (by === 'srs') return `Declined by ${supervisorName()}`;
+  if (by === 'dc') return 'Declined by the Division Chief';
+  return by === 'form' ? 'Declined in the request form sheet' : 'Declined by the AV team';
+}
+
+/** v7.5: ang record sa anyong tinitingnan ng tracker.ts. */
+function trackInput(ev: AVEvent, crew: string[]): TrackInput {
+  const delivered = isDelivered(ev);
+  return {
+    id: ev.id,
+    title: ev.title || 'Untitled event',
+    client: ev.client,
+    venue: ev.venue,
+    services: ev.requested,
+    status: ev.approval,
+    eventDate: ev.eventDate,
+    endDate: ev.endDate,
+    requested: ev.dateRequested,
+    endorsedBy: ev.endorsedBy,
+    endorsedOn: ev.dateEndorsed,
+    approvedBy: ev.approvedBy,
+    approvedOn: ev.dateApproved,
+    delivered,
+    deliveredOn: ev.dateDelivered,
+    shot: ev.pipeline.execution === 'done',
+    closed: isClosed(ev),
+    nextStep: nextPipelineStep(ev)?.label || '',
+    overdue: !delivered && eventSLA(ev) === 'overdue',
+    crew,
+    reason: ev.reason,
+    declinedBy: ev.approval === 'declined' ? declinedText(ev) : '',
+    history: ev.history,
+  };
+}
+
+/** Naihatid na pero hindi pa tapos ang approval, kaya hindi pa ito nabibilang na naserbisyuhan. */
+function deliveredUnapproved(ev: AVEvent): boolean {
+  return isDelivered(ev) && awaitingAction(ev);
+}
+
 /*
  * DRAFTS — ang form ng EventModal ay naka-save sa browser na ito habang
  * nagta-type ka. Isara man ang modal, lumipat ng view o tab, o mag-reload,
@@ -9566,6 +10141,8 @@ type EventDraft = {
   pipeline: Record<PipelineKey, PipelineState>;
   crew: { personnel: string; roles: string[]; status: string }[];
   savedAt: number;
+  /** v7.5: ang record noong binuksan ang form. Ang binago mo lang ang ibinabalik ng draft. */
+  base?: { f: Record<string, string>; requested: string[]; agreed: string[]; pipeline: Record<PipelineKey, PipelineState>; crew: CrewRow[] };
 };
 
 function draftKeyFor(id: string | null): string {
@@ -9859,8 +10436,9 @@ function dateSpan(a: Date | null, b: Date | null): string {
 
 /* ---------------------------------------------------- MATCHING / DEDUP -- */
 
+/** v7.5: kasama na ang bold na Unicode mula sa Facebook at ang may tuldik (tingnan ang dedupe.ts). */
 function normTitle(s: string): string {
-  return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  return plainTitle(s);
 }
 
 /**
@@ -9930,12 +10508,12 @@ function reasonQuote(reason: string): string {
  */
 function assessorOf(ev: AVEvent): string {
   const keys = Object.keys(OFFICIAL).filter((k) => k !== SUPERVISOR_KEY);
-  const who = (line: string) =>
-    keys.find(
-      (k) =>
-        new RegExp(`\\b${k}\\b`, 'i').test(line) ||
-        line.toLowerCase().includes(OFFICIAL[k].fullName.toLowerCase())
-    );
+  // v7.5: ang GUMAWA ng linya, hindi ang kahit sinong nabanggit. Dati, ang "crew updated ·
+  // Marx · Xyrus, Pat" ay nagiging "as assessed by Xyrus".
+  const who = (line: string) => {
+    const k = whoIs(readLog(line).who, knownPeople());
+    return keys.includes(k) ? k : undefined;
+  };
   const lines = [
     ...ev.history.filter((l) => /evaluat|assess|recommend|endors|triage/i.test(l)),
     ...ev.history,
@@ -9956,7 +10534,7 @@ function unservedStatement(ev: AVEvent): string {
   // placeholder ng import ay hindi dahilan (tingnan ang hasRealReason).
   const why = hasRealReason(ev.reason) ? `Reason on record: ${reasonQuote(ev.reason)}` : 'No reason is on record yet.';
   const who = assessorOf(ev);
-  if (ev.approval === 'declined') return `Declined by the Division Chief. ${why} Assessed by ${who}.`;
+  if (ev.approval === 'declined') return `${declinedText(ev)}. ${why} Assessed by ${who}.`;
   if (ev.approval === 'cancelled') return `Cancelled by the requesting office. ${why} Recorded by ${who}.`;
   if (ev.approval === 'rescheduled') return `Moved to another date by the requesting office. ${why} Recorded by ${who}.`;
   const gap = capacityGap(ev);
@@ -9966,7 +10544,7 @@ function unservedStatement(ev: AVEvent): string {
 function formUnservedStatement(q: IntakeRequest): string {
   const why = hasRealReason(q.notes) ? `Reason on record: ${reasonQuote(q.notes)}` : 'No reason is on record yet.';
   return /disapprov|declin/i.test(q.sheetStatus)
-    ? `Declined by the Division Chief. ${why} Assessed by the AV Team (SRS II).`
+    ? `Marked “${q.sheetStatus}” in the request form sheet. ${why} Assessed by the AV Team (SRS II).`
     : `Cancelled by the requesting office. ${why} Recorded by the AV Team (SRS II).`;
 }
 
@@ -10405,7 +10983,14 @@ function groupIntake(items: IntakeRequest[], events: AVEvent[]): IntakeGroup[] {
       return titlesMatch(x.lead.title, q.title, true) && (d === null ? !x.lead.start && !q.start : d <= 1);
     });
     if (g) g.refs.push(q.ref);
-    else out.push({ lead: q, refs: [q.ref], match: possibleMatch(events, q) });
+    else {
+      // v7.5: kung walang tugma sa loob ng 2 araw, hanapin din ang parehong pamagat na iba ang petsa.
+      const match =
+        possibleMatch(events, q) ||
+        findDuplicate(events, { id: q.ref, title: q.title, client: q.agency, start: q.start, end: q.end, refs: [q.ref] })?.ev ||
+        null;
+      out.push({ lead: q, refs: [q.ref], match });
+    }
   });
   return out;
 }
@@ -10522,7 +11107,7 @@ function IntakeInbox({
         {list.slice(0, showAll ? 100 : 10).map((g) => {
           const q = g.lead;
           const act = intakeAction(q);
-          const quick = act.mode !== 'triage' && act.ready;
+          const quick = isPastMode(act.mode) && act.ready;
           const m = g.match;
           return (
             <li key={q.ref} className="av-inbox-row">
@@ -10536,13 +11121,19 @@ function IntakeInbox({
                   {g.refs.length > 1 ? ` · sent ${g.refs.length} times, counted once` : ''}
                   {q.sheetStatus ? ` · “${q.sheetStatus}” in the form sheet` : ''}
                 </p>
+                {!m && act.mode === 'endorse' && (
+                  <p className="av-inbox-m">
+                    “{q.sheetStatus}” there is the SRS II&rsquo;s OK only. It still goes to {supervisorName()}, then to the
+                    Division Chief.
+                  </p>
+                )}
                 {m && (
                   <p className="av-inbox-dup">
                     Looks like “{m.title}” — already in AV Nexus as {m.id} ({APPROVAL_META[m.approval].label},{' '}
                     {fmtDate(m.eventDate)}).
                   </p>
                 )}
-                {!m && act.mode !== 'triage' && !act.ready && (
+                {!m && isPastMode(act.mode) && !act.ready && (
                   <p className="av-inbox-dup">Missing the date, agency or services — review it first.</p>
                 )}
               </div>
@@ -10576,7 +11167,7 @@ function IntakeInbox({
                     </>
                   ) : (
                     <button type="button" className="av-btn text-[13px]" onClick={() => onLog(q, g.refs)}>
-                      {act.mode === 'triage' ? 'Log for evaluation' : 'Review and log'}
+                      {isPastMode(act.mode) ? 'Review and log' : act.label}
                     </button>
                   )}
                 </div>
@@ -10593,8 +11184,9 @@ function IntakeInbox({
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
         {canAct ? (
           <p className="av-note av-dim">
-            <b>Log as done</b> skips evaluation and lands in Delivered. <b>Log for evaluation</b> starts the
-            normal review. <b>Same request</b> links the form to the record already here, so it is never logged twice.
+            <b>Log as done</b> is for events that are over. An event that has not happened yet always goes through{' '}
+            {supervisorName()} and the Division Chief. <b>Same request</b> links the form to the record already here, so it
+            is never logged twice.
           </p>
         ) : (
           <span />
@@ -10616,39 +11208,43 @@ function pairKey(a: string, b: string): string {
   return [a, b].sort().join('|');
 }
 
-/** Mga grupo ng buhay na record na mukhang iisang event. */
+/** Ang record sa anyong ikinukumpara ng dedupe.ts. */
+function recOf(ev: AVEvent): Rec {
+  return {
+    id: ev.id,
+    title: ev.title,
+    client: ev.client,
+    start: ev.eventDate,
+    end: ev.endDate,
+    refs: formRefsIn(ev.remarks),
+    production: streamOfServices(ev.requested) === 'production',
+  };
+}
+
+/** Kinansela o inilipat ng kliyente: hindi doble ang susunod niyang request. */
+const canDuplicate = (ev: AVEvent) => !isExcluded(ev);
+
+/**
+ * Mga grupo ng record na mukhang iisang event.
+ *
+ * v7.5: nasa dedupe.ts na ang tuntunin. Nahuhuli na rin ang parehong pamagat na mali
+ * ang petsa, ang pamagat na naka-bold na Unicode, at ang tinanggihang request na
+ * nailog ulit at naihatid.
+ */
 function duplicateGroups(events: AVEvent[], dismissed: Set<string>): AVEvent[][] {
-  const live = events.filter((e) => !isLocalId(e.id) && APPROVAL_META[e.approval].live);
+  const live = events.filter((e) => !isLocalId(e.id) && canDuplicate(e));
   const parent = new Map<string, string>(live.map((e) => [e.id, e.id]));
   const find = (x: string): string => {
     let r = x;
     while (parent.get(r) !== r) r = parent.get(r) as string;
     return r;
   };
-  const join = (a: string, b: string) => {
+  samePairs(live.map((e) => prepare(recOf(e), matchText))).forEach(([a, b]) => {
     if (dismissed.has(pairKey(a, b))) return;
     const ra = find(a);
     const rb = find(b);
     if (ra !== rb) parent.set(rb, ra);
-  };
-  // 1. Parehong sagot sa form (ref) — kahit magkaiba na ang pamagat o petsa.
-  const byRef = new Map<string, string>();
-  live.forEach((e) =>
-    formRefsIn(e.remarks).forEach((r) => {
-      const prev = byRef.get(r);
-      if (prev) join(prev, e.id);
-      else byRef.set(r, e.id);
-    })
-  );
-  // 2. Halos parehong pamagat sa loob ng 2 araw — sinusuri lang ang magkakalapit na petsa.
-  const dated = live.filter((e) => e.eventDate).sort((a, b) => a.eventDate!.getTime() - b.eventDate!.getTime());
-  const win = 2 * 86400000 + 3600000;
-  for (let i = 0; i < dated.length; i++) {
-    for (let j = i + 1; j < dated.length; j++) {
-      if (dated[j].eventDate!.getTime() - dated[i].eventDate!.getTime() > win) break;
-      if (titlesMatch(dated[i].title, dated[j].title, true)) join(dated[i].id, dated[j].id);
-    }
-  }
+  });
   const groups = new Map<string, AVEvent[]>();
   live.forEach((e) => {
     const r = find(e.id);
@@ -10660,23 +11256,29 @@ function duplicateGroups(events: AVEvent[], dismissed: Set<string>): AVEvent[][]
 /** Ang pinakamalayo na ang narating ang iminumungkahing itira. */
 function keeperOf(group: AVEvent[], crewCount: (id: string) => number): AVEvent {
   const score = (e: AVEvent) =>
-    (isDelivered(e) ? 5 : e.approval === 'approved' ? 4 : e.approval === 'for-approval' ? 3 : e.approval === 'for-endorsement' ? 2 : 1) * 1000 +
+    (e.approval === 'declined' ? 0 : isDelivered(e) ? 5 : e.approval === 'approved' ? 4 : e.approval === 'for-approval' ? 3 : e.approval === 'for-endorsement' ? 2 : 1) * 1000 +
     Math.min(crewCount(e.id), 9) * 50 +
     (e.requestLetter ? 20 : 0) +
     pipelineProgress(e) / 10;
   return group.slice().sort((a, b) => score(b) - score(a) || a.id.localeCompare(b.id))[0];
 }
 
-/** Para sa bagong record: may kapareho na ba? */
-function likelyDuplicate(events: AVEvent[], title: string, date: Date | null): AVEvent | null {
-  if (!title.trim() || !date) return null;
-  return (
-    events.find((e) => {
-      if (!APPROVAL_META[e.approval].live) return false;
-      const d = daysApart(e.eventDate, date);
-      return d !== null && d <= 2 && titlesMatch(e.title, title, true);
-    }) || null
-  );
+interface DupHit {
+  ev: AVEvent;
+  hit: Hit;
+}
+
+/**
+ * May record na ba ang request na ito? Ang "same" ay sigurado (parehong sagot sa form,
+ * o parehong pamagat, petsa at opisina) at hindi na mase-save. Ang "likely" ay
+ * kailangang kumpirmahin ng tao. Ang tinanggihan ay "likely" lang: puwedeng humiling ulit.
+ */
+function findDuplicate(events: AVEvent[], rec: Rec): DupHit | null {
+  const list = events.filter(canDuplicate);
+  const found = findSame(list.map((e) => prepare(recOf(e), matchText)), prepare(rec, matchText));
+  const ev = found && list.find((e) => e.id === found.rec.id);
+  if (!found || !ev) return null;
+  return { ev, hit: ev.approval === 'declined' ? { ...found.hit, level: 'likely' } : found.hit };
 }
 
 function DuplicatePanel({
@@ -10771,7 +11373,7 @@ function DuplicatePanel({
 
 /** Ang SRS II — siya lang (at ang admin) ang nag-e-evaluate at nagla-log ng request. */
 function evaluatorKeys(): string[] {
-  return Object.keys(OFFICIAL).filter((k) => {
+  return Object.keys(OFFICIAL).filter((k) => !OFFICIAL[k].former).filter((k) => {
     const d = String((OFFICIAL as Record<string, { designation: string }>)[k]?.designation || '');
     return /science research specialist ii\b|\bsrs ii\b/i.test(d) && !/supervising|senior/i.test(d);
   });
@@ -10782,11 +11384,31 @@ function evaluatorLabel(): string {
   return k.length ? `${k.join(' or ')} (SRS II)` : 'the SRS II';
 }
 
+/** Ang taong ito ba ang tinutukoy ng pangalan o email? Isang tao lang ang puwedeng tumugma. */
 function nameMatches(name: string, key: string): boolean {
-  const n = String(name || '').toLowerCase();
-  if (!n || !key) return false;
-  const full = String((OFFICIAL as Record<string, { fullName?: string }>)[key]?.fullName || '').toLowerCase();
-  return n.includes(key.toLowerCase()) || (!!full && n.includes(full.split(' ')[0]));
+  return !!name && !!key && whoIs(name, knownPeople()) === key;
+}
+
+/** "Ma'am Lotus" — ang tawag sa Supervising SRS saanman sa dashboard. */
+function supervisorName(): string {
+  const o = OFFICIAL[SUPERVISOR_KEY];
+  return o?.label || o?.fullName || 'the Supervising SRS';
+}
+
+/** Ang Supervising SRS ba ang nasa log? Papel, pangalan o email ang puwedeng nakasulat. */
+function isSrsName(who: string): boolean {
+  const n = String(who || '');
+  return /supervising|\bsv?srs\b/i.test(n) || nameMatches(n, SUPERVISOR_KEY);
+}
+
+/** v7.5: tawag sa tao sa screen. Dati, ang unang salita ng pangalan lang — kaya "Ma., here's what needs you". */
+function callName(name: string): string {
+  const n = String(name || '').trim();
+  if (isSrsName(n)) return supervisorName();
+  const k = whoIs(n, knownPeople());
+  if (k) return k;
+  if (/division chief/i.test(n) || n.includes('@')) return n;
+  return n.split(/\s+/).find((w) => !/^(ma|mr|ms|mrs|dr|dra|engr|atty|asec|usec)\.?$/i.test(w)) || n;
 }
 
 function isEvaluator(role: string, name: string): boolean {
@@ -10821,7 +11443,7 @@ function TodoCenter({
   note?: string;
 }) {
   const [open, setOpen] = useState<string | null>(null);
-  const first = String(who || '').split(/\s+/)[0] || 'there';
+  const first = callName(who) || 'there';
   return (
     <section className="av-card av-todo" aria-label="Your to-do">
       <div className="av-todo-head">
@@ -11047,44 +11669,59 @@ function importRowFromEvent(
     csm: ev.csm ? String(ev.csm) : '',
     link: ev.link,
     remarks: [ev.remarks, note].filter(Boolean).join(' · '),
+    // v7.5: ang naihatid na, hanggang Client delivery LANG ang tapos. Kapag wala ito,
+    // minamarkahan ng import na tapos na rin ang DMC transfer at CSM form kapag may petsa.
+    ...(status === 'approved' && isDelivered(ev)
+      ? Object.fromEntries(PIPELINE_STEPS.map((st) => [stepField(st.key), PIPELINE_META[ev.pipeline[st.key]].label]))
+      : {}),
   };
 }
 
-type IntakeMode = 'done' | 'approved' | 'declined' | 'cancelled' | 'triage';
+type IntakeMode = FormMode;
 
 /**
- * Ang tamang gawin sa isang sagot sa form, batay sa petsa at sa Status
- * column ng form sheet. Ang lumang request na tapos na ay hindi na dapat
- * dumaan sa triage.
+ * Ang tamang gawin sa isang sagot sa form, batay sa petsa at sa Status column ng form
+ * sheet. Ang lumang request na tapos na ay hindi na dapat dumaan sa evaluation.
+ *
+ * v7.5: wala nang "Log as approved". Ang "Approved" sa form sheet ay OK lang ng SRS II,
+ * kaya ang paparating na event ay ipinapadala sa Supervising SRS (tingnan ang formMode).
  */
 function intakeAction(q: IntakeRequest): { mode: IntakeMode; label: string; ready: boolean } {
-  const st = q.sheetStatus.toLowerCase();
+  const mode = formMode(q.sheetStatus, q.end || q.start, new Date());
   const ready = !!q.start && q.services.length > 0 && !!q.agency.trim();
-  const end = q.end || q.start;
-  const today0 = new Date();
-  today0.setHours(0, 0, 0, 0);
-  if (/disapprov|declin/.test(st)) return { mode: 'declined', label: 'Log as declined', ready };
-  if (/cancel/.test(st)) return { mode: 'cancelled', label: 'Log as cancelled', ready };
-  if (end && end.getTime() < today0.getTime()) return { mode: 'done', label: 'Log as done', ready };
-  if (/approv|ongoing/.test(st)) return { mode: 'approved', label: 'Log as approved', ready };
-  return { mode: 'triage', label: 'Log for triage', ready: true };
+  return { mode, label: intakeLabel(mode), ready: isPastMode(mode) ? ready : true };
+}
+
+/** Itinatala na tapos na (import). Ang dalawang iba ay pumapasok sa approval chain. */
+function isPastMode(mode: IntakeMode | undefined | null): mode is 'done' | 'declined' | 'cancelled' {
+  return mode === 'done' || mode === 'declined' || mode === 'cancelled';
+}
+
+function intakeLabel(mode: IntakeMode): string {
+  return mode === 'done'
+    ? 'Log as done'
+    : mode === 'declined'
+    ? 'Log as declined'
+    : mode === 'cancelled'
+    ? 'Log as cancelled'
+    : mode === 'endorse'
+    ? `Send to ${supervisorName()}`
+    : 'Log for evaluation';
 }
 
 /** Ang status na isusulat sa sheet para sa bawat paraan ng pag-log mula sa form. */
 const PAST_STATUS: Record<IntakeMode, ApprovalKey> = {
   done: 'approved',
-  approved: 'approved',
   declined: 'declined',
   cancelled: 'cancelled',
+  endorse: 'for-endorsement',
   triage: 'for-evaluation',
 };
 
-const PAST_LABEL: Record<IntakeMode, string> = {
+const PAST_LABEL: Record<'done' | 'declined' | 'cancelled', string> = {
   done: 'Save as delivered',
-  approved: 'Save as approved',
   declined: 'Save as declined',
   cancelled: 'Save as cancelled',
-  triage: 'Log for triage',
 };
 
 /**
@@ -11103,6 +11740,14 @@ function hasRef(text: string, ref: string): boolean {
 function intakePrefill(q: IntakeRequest, mode: IntakeMode): AVEvent {
   const ev = eventFromIntake(q);
   if (mode === 'declined' || mode === 'cancelled') ev.reason = q.notes;
+  // v7.5: ang OK ng SRS II sa form sheet ay dinadala sa Supervising SRS, at nakatala kung saan galing.
+  if (!isPastMode(mode)) {
+    ev.approval = PAST_STATUS[mode];
+    ev.approvalRaw = SERVER_STATUS[ev.approval];
+    if (q.sheetStatus) {
+      ev.remarks = `${ev.remarks} · Form sheet status: ${q.sheetStatus}${q.notes ? ` (${q.notes})` : ''}`.slice(0, 1500);
+    }
+  }
   if (mode === 'done') {
     const steps = stepsFor(q.stream, q.services);
     PIPELINE_STEPS.forEach((st) => {
@@ -11523,6 +12168,12 @@ function requestedAfterEvent(ev: AVEvent): boolean {
   return dayKey(ev.dateRequested) > dayKey(ev.endDate || ev.eventDate);
 }
 
+/** v7.5: lampas isang buwan, o baligtad — karaniwang maling buwan ang napili sa End date. */
+function longSpan(ev: AVEvent): boolean {
+  if (!ev.eventDate || !ev.endDate || !APPROVAL_META[ev.approval].live) return false;
+  return ev.endDate.getTime() < ev.eventDate.getTime() || eventSpanDays(ev) > 31;
+}
+
 /** Ilang record ang may hindi magkatugmang sinasabi — para sa to-do. */
 function dataCheckCount(events: AVEvent[]): number {
   const recentCut = new Date();
@@ -11530,6 +12181,7 @@ function dataCheckCount(events: AVEvent[]): number {
   return events.filter((ev) => {
     if (ev.approval === 'for-evaluation' && eventEnded(ev)) return true;
     if (isOrphanedReplaced(ev, events) || unservedNoReason(ev) || requestedAfterEvent(ev)) return true;
+    if (deliveredUnapproved(ev) || longSpan(ev)) return true;
     if (!isAuthorised(ev)) return false;
     if (ev.dateDelivered && !isDelivered(ev)) return true;
     if (servedOnMarkDay(ev)) return true;
@@ -11578,9 +12230,13 @@ function DataChecks({
   const orphaned = events.filter((ev) => isOrphanedReplaced(ev, events));
   const noReason = events.filter(unservedNoReason);
   const reqAfter = events.filter(requestedAfterEvent);
+  const unapproved = events.filter(deliveredUnapproved);
+  const spans = events.filter(longSpan);
   // Isang record, isang bilang — kapareho ng dataCheckCount, kahit nasa dalawang grupo.
   const total = new Set(
-    [...dateNoStep, ...stepNoDate, ...stuck, ...markDay, ...orphaned, ...noReason, ...reqAfter].map((ev) => ev.id)
+    [...dateNoStep, ...stepNoDate, ...stuck, ...markDay, ...orphaned, ...noReason, ...reqAfter, ...unapproved, ...spans].map(
+      (ev) => ev.id
+    )
   ).size;
   if (!total) return null;
   const markDays = Array.from(new Set(markDay.map((ev) => (ev.dateDelivered ? fmtDate(ev.dateDelivered) : '')))).filter(Boolean);
@@ -11671,6 +12327,17 @@ function DataChecks({
                 Record as done
               </button>
             )}
+          />
+          <Group
+            title="Delivered, but the approval is not finished"
+            note="Until it is approved, this does not count as served on any page. Open it and send the email again to whoever has it."
+            list={unapproved}
+            meta={(ev) => `with ${ev.approval === 'for-evaluation' ? 'the AV team' : ev.approval === 'for-endorsement' ? supervisorName() : 'the Division Chief'}`}
+          />
+          <Group
+            title="The end date looks wrong"
+            note="The event is longer than a month, or it ends before it starts. The target date is counted from the end date, so check the month."
+            list={spans}
           />
           <Group
             title="Delivery date filled in, but Client delivery is not Done"
@@ -11827,7 +12494,7 @@ function dayLoads(
       .filter(([, list]) => list.length > 1)
       .map(([n]) => n);
     d.needed = d.events.length * CREW_PER_EVENT;
-    d.short = d.events.length > 1 ? Math.max(0, d.needed - crewOnHand()) : 0;
+    d.short = d.events.length > 1 ? Math.max(0, d.needed - crewOnHand(d.date)) : 0;
   });
   return out;
 }
@@ -11854,18 +12521,6 @@ function chipStyle(ev: AVEvent): React.CSSProperties {
   }
   if (isAuthorised(ev)) return { background: 'var(--tint-blue)', color: 'var(--signal-strong)', border: '1px solid transparent' };
   return { background: 'var(--tint-amber)', color: 'var(--waiting)', border: '1px solid transparent' };
-}
-
-function initials(name: string): string {
-  return (
-    String(name || '?')
-      .split(/\s+/)
-      .filter(Boolean)
-      .slice(0, 2)
-      .map((w) => w[0])
-      .join('')
-      .toUpperCase() || '?'
-  );
 }
 
 /** Mga araw sa susunod na 14 na may banggaan o kulang sa tao. */
@@ -12112,7 +12767,7 @@ function DeploymentCalendar({
                       <span className="mt-1 flex flex-wrap gap-0.5">
                         {Array.from(d.people.keys()).map((n) => (
                           <span key={n} className={`av-cal-who ${d.clashes.includes(n) ? 'clash' : ''}`} title={n}>
-                            {initials(n)}
+                            {monogram(n, TEAM.map((t) => t.name))}
                           </span>
                         ))}
                       </span>
@@ -12540,32 +13195,12 @@ function useDebounced<T>(value: T, ms = 160): T {
   return v;
 }
 
-/** Larawan ng tauhan; initials kapag wala o sira ang larawan (hal. bagong DOSTv staff). */
-function Avatar({ name, image, className = '' }: { name: string; image?: string; className?: string }) {
-  const [broken, setBroken] = useState(false);
-  useEffect(() => {
-    setBroken(false);
-  }, [image]);
-  if (!image || broken) {
-    const ini =
-      String(name || '?')
-        .split(/\s+/)
-        .filter(Boolean)
-        .slice(0, 2)
-        .map((w) => w[0])
-        .join('')
-        .toUpperCase() || '?';
-    return (
-      <span
-        className={`${className} flex items-center justify-center bg-[var(--signal-soft)] font-semibold text-[var(--signal)]`}
-        aria-label={name}
-      >
-        {ini}
-      </span>
-    );
-  }
+/** v7.5: unang letra ng tao (dalawa kapag may kapareho), hindi larawan — para pare-pareho kahit sino ang bago. */
+function Avatar({ name, className = '' }: { name: string; className?: string }) {
   return (
-    <img src={image} alt={name} loading="lazy" decoding="async" className={className} onError={() => setBroken(true)} />
+    <span className={`av-mono ${className}`} aria-hidden="true">
+      {monogram(name, TEAM.map((t) => t.name))}
+    </span>
   );
 }
 
@@ -12858,7 +13493,6 @@ type TallyState = 'live' | 'progress' | 'off';
 
 interface TallyItem {
   name: string;
-  image: string;
   rank: string;
   state: TallyState;
   onSite: AVEvent[];
@@ -12893,7 +13527,7 @@ function TallyWall({
           </button>
         )}
       </div>
-      <div className="av-tally">
+      <div className="av-tally" data-n={items.length > 4 && items.length < 7 ? '3' : '4'}>
         {items.map((t) => {
           const first = t.onSite[0];
           const line =
@@ -12917,14 +13551,6 @@ function TallyWall({
               onClick={() => onPick(on ? 'ALL' : t.name)}
             >
               <span className="lamp" aria-hidden="true" />
-              <span className="pic">
-                {t.image ? (
-                  <img src={t.image} alt="" loading="lazy" decoding="async" />
-                ) : (
-                  <span className="ini">{t.name.slice(0, 2)}</span>
-                )}
-                {t.state !== 'off' && <span className="tag">{t.state === 'live' ? 'On site' : 'In progress'}</span>}
-              </span>
               <span className="cap">
                 <span className="nm">{t.name}</span>
                 <span className="rk">{t.rank}</span>
@@ -12941,11 +13567,6 @@ function TallyWall({
       </div>
     </section>
   );
-}
-
-/** Small square face crop for the built-in crew photos; any other photo is used as is. */
-function avatarSrc(src?: string): string | undefined {
-  return src && /^\/crew\/[a-z]+-640\.webp$/.test(src) ? src.replace('-640.webp', '-av.webp') : src;
 }
 
 interface RundownRow {
@@ -12970,7 +13591,8 @@ function Rundown({
   today: Date;
   stateOf: (name: string) => TallyState;
   onOpen: (ev: AVEvent) => void;
-  onCalendar: () => void;
+  /** Wala ito kapag ang papel niya ay walang Compliance, kung saan naroon ang calendar. */
+  onCalendar?: () => void;
 }) {
   const todayKey = dayKey(today);
   const onAir = rows.filter((r) => dayKey(r.day) === todayKey && !r.tentative).length;
@@ -12989,15 +13611,17 @@ function Rundown({
           </h2>
           <p className="av-sec-sub">Deployments today and the next six days</p>
         </div>
-        <button type="button" className="av-btn-ghost" onClick={onCalendar}>
-          Deployment calendar
-        </button>
+        {onCalendar && (
+          <button type="button" className="av-btn-ghost" onClick={onCalendar}>
+            Deployment calendar
+          </button>
+        )}
       </div>
       {rows.length === 0 ? (
         <p className="av-run-empty">No deployments in the next seven days.</p>
       ) : (
         <ol className="av-run-list">
-          {rows.slice(0, 6).map((r) => {
+          {(onCalendar ? rows.slice(0, 6) : rows).map((r) => {
             const isToday = dayKey(r.day) === todayKey;
             const meta = APPROVAL_META[r.ev.approval];
             return (
@@ -13027,14 +13651,12 @@ function Rundown({
                     <span className="m">{[r.ev.client, r.ev.venue].filter(Boolean).join(' · ')}</span>
                   </span>
                   <span className="crew">
-                    {r.crew.slice(0, 4).map((n) => {
-                      const tm = TEAM.find((x) => x.name === n);
-                      return (
-                        <span key={n} className="av-run-av" title={n} data-s={stateOf(n)}>
-                          {tm?.image ? <img src={avatarSrc(tm.image)} alt="" /> : <span>{n.slice(0, 2)}</span>}
-                        </span>
-                      );
-                    })}
+                    {r.crew.slice(0, 4).map((n) => (
+                      <span key={n} className="av-run-av" title={n} data-s={stateOf(n)}>
+                        {monogram(n, TEAM.map((t) => t.name))}
+                      </span>
+                    ))}
+                    {r.crew.length > 4 && <span className="av-run-av is-more">+{r.crew.length - 4}</span>}
                     {r.unstaffed && <span className="av-flag refused">Unstaffed</span>}
                   </span>
                   <span className="st">
@@ -13053,7 +13675,7 @@ function Rundown({
               </li>
             );
           })}
-          {rows.length > 6 && (
+          {onCalendar && rows.length > 6 && (
             <li>
               <button type="button" className="av-run-more" onClick={onCalendar}>
                 {rows.length - 6} more this week · open the deployment calendar
@@ -13119,9 +13741,16 @@ function AccomplishmentsView({
   now: Date;
   onOpen?: (id: string) => void;
 }) {
-  const year = now.getFullYear();
+  /** v7.5: mapipili ang taon. Ang natapos na taon ay buong labindalawang buwan. */
+  const [picked, setPicked] = useState<number | null>(null);
+  const dates = useMemo(() => rows.map((r) => r.date), [rows]);
+  const years = useMemo(() => yearsWith(dates, now).filter((y) => y <= now.getFullYear()), [dates, now]);
+  // May naihatid na ba ngayong taon? Ang paparating lang na event ay hindi pa dahilan para lumipat ng taon.
+  const year = picked ?? startYear(rows.filter((r) => r.delivered).map((r) => r.date), now);
+  const thisYear = year === now.getFullYear();
   const [withCurrent, setWithCurrent] = useState(false);
   const rep = useMemo(() => monthlyReport(rows, year), [rows, year]);
+  const prev = useMemo(() => previousYear(rows, year), [rows, year]);
 
   /**
    * v7.3.3: ang drill-down. Bawat bilang sa talahanayan ay may pinanggalingan —
@@ -13158,17 +13787,17 @@ function AccomplishmentsView({
     [pick, counted]
   );
   const pickLabel = pick ? REPORT_LINES.find((l) => l.key === pick.line) : null;
-  const targets = year === 2026 ? TARGETS_2026 : null;
-  const upto = Math.min(12, Math.max(1, now.getMonth() + (withCurrent ? 1 : 0)));
+  const targets = TARGETS[year] || null;
+  const upto = monthsCounted(year, now, withCurrent);
   const delivered = sumTo(rep.delivered, upto);
   const target = targets ? sumTo(targets, upto) : 0;
-  const last = year === 2026 ? sumTo(ACTUAL_2025, upto) : 0;
+  const last = prev ? sumTo(prev, upto) : 0;
   const pct = target ? Math.round((delivered / target) * 100) : null;
   const tone = pct === null ? '' : pct >= 100 ? 'served' : pct >= 90 ? 'waiting' : 'refused';
   const req = sumTo(rep.requests, upto);
   const served = sumTo(rep.served, upto);
   const through = MONTH_ABBR[upto - 1];
-  const max = Math.max(10, ...rep.delivered, ...(targets || []), ...(year === 2026 ? ACTUAL_2025 : []));
+  const max = Math.max(10, ...rep.delivered, ...(targets || []), ...(prev || []));
   const top = Math.ceil(max / 10) * 10;
 
   const exportYear = () => {
@@ -13195,7 +13824,7 @@ function AccomplishmentsView({
     downloadCSV(`AV accomplishments ${year}.csv`, out);
     downloadCSV(`AV accomplishments ${year} summary.csv`, [
       ['Month', 'Services delivered', `${year} target`, `${year - 1}`],
-      ...MONTH_ABBR.map((m, i) => [m, rep.delivered[i], targets ? targets[i] : '', year === 2026 ? ACTUAL_2025[i] : '']),
+      ...MONTH_ABBR.map((m, i) => [m, rep.delivered[i], targets ? targets[i] : '', prev ? prev[i] : '']),
     ]);
   };
 
@@ -13203,7 +13832,7 @@ function AccomplishmentsView({
     <div className="av-acc">
       <PrintHead
         title="AV Services Accomplishment Report"
-        period={`January to ${MONTH_ABBR[upto - 1]} ${year}`}
+        period={upto === 1 ? `January ${year}` : `January to ${MONTH_ABBR[upto - 1]} ${year}`}
         asOf={now.toLocaleString('en-PH', { day: 'numeric', month: 'long', year: 'numeric', hour: 'numeric', minute: '2-digit' })}
       />
       <div className="av-sec-row no-print">
@@ -13214,10 +13843,27 @@ function AccomplishmentsView({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <label className="av-toggle">
-            <input type="checkbox" checked={withCurrent} onChange={(e) => setWithCurrent(e.target.checked)} />
-            Include {MONTH_ABBR[now.getMonth()]} so far
-          </label>
+          <select
+            className="av-btn-ghost av-select"
+            aria-label="Year"
+            value={year}
+            onChange={(e) => {
+              setPicked(Number(e.target.value));
+              setPick(null);
+            }}
+          >
+            {years.map((y) => (
+              <option key={y} value={y}>
+                {y}
+              </option>
+            ))}
+          </select>
+          {thisYear && now.getMonth() > 0 && (
+            <label className="av-toggle">
+              <input type="checkbox" checked={withCurrent} onChange={(e) => setWithCurrent(e.target.checked)} />
+              Include {MONTH_ABBR[now.getMonth()]} so far
+            </label>
+          )}
           <button type="button" className="av-btn-ghost" onClick={exportYear}>
             Export (Excel layout)
           </button>
@@ -13232,20 +13878,20 @@ function AccomplishmentsView({
           <span className="l">Services delivered</span>
           <span className="v">{delivered}</span>
           <span className="s">
-            Jan to {through}
-            {targets ? ` · target to date ${target}` : ''}
+            {upto === 1 ? 'January' : `Jan to ${through}`}
+            {targets ? ` · target ${upto < 12 ? 'to date ' : ''}${target}` : ''}
           </span>
         </div>
         <div className="av-stat" data-tone={tone}>
           <span className="l">Against target</span>
           <span className="v">{pct === null ? '—' : `${pct}%`}</span>
-          <span className="s">{pct === null ? 'No target set for this year' : `${delivered} of ${target}`}</span>
+          <span className="s">{pct === null ? `No ${year} target has been set yet` : `${delivered} of ${target}`}</span>
         </div>
         <div className="av-stat">
           <span className="l">Same months in {year - 1}</span>
-          <span className="v">{last || '—'}</span>
+          <span className="v">{prev ? last : '—'}</span>
           <span className="s">
-            {last ? `${delivered - last >= 0 ? '+' : ''}${delivered - last} this year` : 'No figures for that year'}
+            {prev ? `${delivered - last >= 0 ? '+' : ''}${delivered - last} in ${year}` : 'No figures for that year'}
           </span>
         </div>
         <div className="av-stat">
@@ -13255,9 +13901,13 @@ function AccomplishmentsView({
             <small> of {req}</small>
           </span>
           <span className="s">
-            Every request dated Jan to {through}
-            {sumTo(rep.declined, upto) + sumTo(rep.excluded, upto) > 0 &&
-              `, including ${sumTo(rep.declined, upto)} declined and ${sumTo(rep.excluded, upto)} cancelled or moved`}
+            {[
+              sumTo(rep.declined, upto) && `${sumTo(rep.declined, upto)} declined`,
+              sumTo(rep.excluded, upto) && `${sumTo(rep.excluded, upto)} cancelled or moved`,
+              sumTo(rep.open, upto) && `${sumTo(rep.open, upto)} still open`,
+            ]
+              .filter(Boolean)
+              .join(', ') || `Every request dated ${upto === 1 ? 'January' : `Jan to ${through}`}`}
           </span>
         </div>
       </div>
@@ -13268,7 +13918,7 @@ function AccomplishmentsView({
           <span className="lg">
             <span><i className="b" />Delivered</span>
             {targets && <span><i className="t" />Target</span>}
-            {year === 2026 && <span><i className="p" />{year - 1}</span>}
+            {prev && <span><i className="p" />{year - 1}</span>}
           </span>
         </figcaption>
         <svg
@@ -13293,9 +13943,7 @@ function AccomplishmentsView({
             const future = i >= upto;
             return (
               <g key={m}>
-                {year === 2026 && (
-                  <rect x={x + 58} y={262 - h(ACTUAL_2025[i])} width="8" height={h(ACTUAL_2025[i])} className="prev" rx="2" />
-                )}
+                {prev && <rect x={x + 58} y={262 - h(prev[i])} width="8" height={h(prev[i])} className="prev" rx="2" />}
                 <rect x={x + 8} y={262 - h(d)} width="46" height={h(d)} className={future ? 'bar future' : 'bar'} rx="4" />
                 {d > 0 && (
                   <text x={x + 31} y={252 - h(d)} className="val" textAnchor="middle">
@@ -13509,6 +14157,7 @@ function AccomplishmentsView({
                   ['Served', rep.served],
                   ['Not served (declined)', rep.declined],
                   ['Excluded (cancelled or moved)', rep.excluded],
+                  ['Still open', rep.open],
                 ] as [string, number[]][]
               ).map(([label, row]) => (
                 <tr key={label}>
@@ -13552,41 +14201,1108 @@ function BackfillCard({ count, onRun, busy }: { count: number; onRun: () => void
   );
 }
 
+/* ========================================= MY WORK AND TRACKER (v7.5) ===
+   Dalawang pahinang ginawa para sa phone muna:
+     My work — ang kailangan mong gawin NGAYON, ayon sa papel mo.
+     Tracker — nasaan na ang bawat request at sino ang may hawak. Para sa lahat.
+   Walang bagong tuntunin dito: ang mga puwedeng gawin ay galing sa workflow.ts, at
+   ang lahat ng save ay dumadaan sa parehong pila na gumagana kahit walang signal.
+   ====================================================================== */
+
+const WEEKDAY: Intl.DateTimeFormatOptions = { weekday: 'short', day: 'numeric', month: 'short' };
+
+/** "Mon 12 Jan – Wed 14 Jan", may taon lang kapag iba sa ngayon. */
+function whenText(a: Date | null, b: Date | null): string {
+  if (!a) return 'Date not given';
+  const f = (d: Date) =>
+    d.toLocaleDateString('en-GB', d.getFullYear() === new Date().getFullYear() ? WEEKDAY : { ...WEEKDAY, year: 'numeric' });
+  return !b || dayKey(a) === dayKey(b) ? f(a) : `${f(a)} – ${f(b)}`;
+}
+
+/** Gaano na katagal. Kapag wala pang isang working day, ang mismong petsa ang ipinapakita. */
+function waitText(waited: number | null, since: Date | null): string {
+  if (waited) return `${waited} working day${waited === 1 ? '' : 's'}`;
+  return since ? `since ${since.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}` : '';
+}
+
+/** Bukas ang mapa ng phone sa lugar ng event. */
+function MapLink({ venue }: { venue: string }) {
+  if (!venue.trim() || /^(online|zoom|tba|tbd|to be (advised|announced))/i.test(venue.trim())) return null;
+  return (
+    <a
+      className="av-wk-link"
+      href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(venue)}`}
+      target="_blank"
+      rel="noreferrer"
+    >
+      Map
+    </a>
+  );
+}
+
+/** Ang mahahalagang detalye ng isang request, gaya ng nasa request form. */
+function RequestFacts({ ev, sameDay }: { ev: AVEvent; sameDay: AVEvent[] }) {
+  const gap = capacityGap(ev);
+  const agreed = agreedVolume(ev);
+  return (
+    <dl className="av-wk-facts">
+      <dt>Date</dt>
+      <dd>{whenText(ev.eventDate, ev.endDate)}</dd>
+      <dt>Venue</dt>
+      <dd>
+        {ev.venue || 'Not given'} <MapLink venue={ev.venue} />
+      </dd>
+      <dt>Asked for</dt>
+      <dd>{ev.requested.join(', ') || 'No services listed'}</dd>
+      {ev.approval !== 'for-evaluation' && (
+        <>
+          <dt>Team can do</dt>
+          <dd>
+            {gap.length ? agreed.filter((x) => !gap.includes(x)).join(', ') || 'None of them' : 'All of it'}
+            {gap.length > 0 && (
+              <span className="av-wk-sub">
+                Not {gap.join(', ')}
+                {ev.reason ? `: ${ev.reason}` : ''}
+              </span>
+            )}
+          </dd>
+          <dt>AV team</dt>
+          <dd>{ev.approvalRemarks.trim() || <span className="av-dim">No recommendation written</span>}</dd>
+        </>
+      )}
+      {ev.urgentNote.trim() && (
+        <>
+          <dt>Urgent</dt>
+          <dd>{ev.urgentNote}</dd>
+        </>
+      )}
+      {sameDay.length > 0 && (
+        <>
+          <dt>Same day</dt>
+          <dd>
+            {sameDay.map((o) => (
+              <span key={o.id} className="av-wk-line">
+                {o.title} <span className="av-dim">({APPROVAL_META[o.approval].label.toLowerCase()})</span>
+              </span>
+            ))}
+          </dd>
+        </>
+      )}
+      {ev.requestLetter && (
+        <>
+          <dt>Letter</dt>
+          <dd>
+            <a className="av-wk-link" href={letterHref(ev.requestLetter)} target="_blank" rel="noreferrer">
+              Open the request letter
+            </a>
+          </dd>
+        </>
+      )}
+    </dl>
+  );
+}
+
+/** Ang bahagi ng TrackRow na kailangan ng card: gaano na katagal naghihintay. */
+type Wait = { waited: number | null; since: Date | null } | null;
+
+function WorkHead({ ev, wait = null, sync }: { ev: AVEvent; wait?: Wait; sync: SyncBadge }) {
+  return (
+    <header className="av-wk-h">
+      <p className="k">
+        <span>{ev.client || 'No office given'}</span>
+        {wait && (wait.waited || wait.since) && (
+          <span>
+            {wait.waited ? 'waiting ' : ''}
+            {waitText(wait.waited, wait.since)}
+          </span>
+        )}
+      </p>
+      <h4>{ev.title || 'Untitled event'}</h4>
+      {sync && (
+        <p className="s">{sync === 'failed' ? 'Not saved to the sheet yet. Open the sync list.' : sync === 'offline' ? 'Saved on this device, waiting for signal' : 'Saving…'}</p>
+      )}
+    </header>
+  );
+}
+
+/** Para sa SRS at sa Division Chief: basahin, saka magdesisyon — lahat sa iisang card. */
+function DecisionCard({
+  ev,
+  role,
+  evaluator,
+  canNote,
+  wait,
+  sameDay,
+  sync,
+  onDecide,
+  onOpen,
+}: {
+  ev: AVEvent;
+  role: string;
+  evaluator: boolean;
+  canNote: boolean;
+  wait: Wait;
+  sameDay: AVEvent[];
+  sync: SyncBadge;
+  onDecide: (ev: AVEvent, to: ApprovalKey, o: { reason?: string; note?: string }) => void;
+  onOpen: (ev: AVEvent) => void;
+}) {
+  return (
+    <li className="av-card av-wk">
+      <WorkHead ev={ev} wait={wait} sync={sync} />
+      <RequestFacts ev={ev} sameDay={sameDay} />
+      <div className="av-wk-f">
+        {eventEnded(ev) && (
+          <p className="av-note">
+            <b>
+              {isDelivered(ev)
+                ? `This event is over and was delivered${ev.dateDelivered ? ` on ${fmtDate(ev.dateDelivered)}` : ''}.`
+                : 'This event is already over.'}
+            </b>{' '}
+            It is not counted as served until it is approved.
+          </p>
+        )}
+        <DecisionBar ev={ev} role={role} evaluator={evaluator} canNote={canNote} onDecide={(to, o) => onDecide(ev, to, o)} />
+        <button type="button" className="av-wk-link" onClick={() => onOpen(ev)}>
+          Open the full record
+        </button>
+      </div>
+    </li>
+  );
+}
+
+/** Para sa SRS II: ano ang kaya ng team, ano ang rekomendasyon, saka ipadala. */
+function EvaluateCard({
+  ev,
+  wait,
+  sameDay,
+  booked,
+  sync,
+  onSave,
+  onPast,
+  onOpen,
+}: {
+  ev: AVEvent;
+  wait: Wait;
+  sameDay: AVEvent[];
+  /** Sino sa team ang may ibang event sa mga petsang ito. */
+  booked: { name: string; on: string }[];
+  sync: SyncBadge;
+  onSave: (ev: AVEvent, o: { agreed: string[]; advice: string; reason: string; send: boolean }) => void;
+  onPast: (ev: AVEvent) => void;
+  onOpen: (ev: AVEvent) => void;
+}) {
+  const [agreed, setAgreed] = useState<string[]>(ev.agreed.length ? ev.agreed : ev.requested);
+  const [advice, setAdvice] = useState(ev.approvalRemarks);
+  const [reason, setReason] = useState(ev.reason);
+  const gap = ev.requested.filter((x) => !agreed.includes(x));
+  const free = TEAM.map((t) => t.name).filter((n) => !booked.some((b) => b.name === n));
+  const missing = gap.length > 0 && !reason.trim();
+  const ended = eventEnded(ev);
+  const save = (send: boolean) => onSave(ev, { agreed, advice, reason: gap.length ? reason : ev.reason, send });
+  return (
+    <li className="av-card av-wk">
+      <WorkHead ev={ev} wait={wait} sync={sync} />
+      <RequestFacts ev={ev} sameDay={sameDay} />
+      {ended ? (
+        <div className="av-wk-f">
+          <p className="av-note">
+            <b>This event has already happened.</b> If it was covered, record it as completed. It is counted as served.
+          </p>
+          <div className="av-decide-row">
+            <button type="button" className="av-btn" onClick={() => onPast(ev)}>
+              Record as completed
+            </button>
+            <button type="button" className="av-btn-ghost" onClick={() => onOpen(ev)}>
+              Open the full record
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="av-wk-f">
+          <p className="av-note">
+            {free.length ? (
+              <>
+                <b>Free on those dates:</b> {free.join(', ')}.
+              </>
+            ) : (
+              <b>Everyone is booked on those dates.</b>
+            )}{' '}
+            {booked.map((b) => `${b.name} is on ${b.on}.`).join(' ')}
+          </p>
+          <fieldset className="av-wk-q">
+            <legend>What can the team cover?</legend>
+            {ev.requested.map((svc) => (
+              <label key={svc} className="av-wk-tick">
+                <input
+                  type="checkbox"
+                  checked={agreed.includes(svc)}
+                  onChange={() => setAgreed((p) => (p.includes(svc) ? p.filter((x) => x !== svc) : [...p, svc]))}
+                />
+                {svc}
+              </label>
+            ))}
+          </fieldset>
+          {gap.length > 0 && (
+            <label className="av-wk-in">
+              <span>Why not {gap.join(' and ')}? (required)</span>
+              <textarea
+                rows={2}
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                placeholder="For example: No available camera operator on that date."
+              />
+            </label>
+          )}
+          <label className="av-wk-in">
+            <span>Recommendation for {supervisorName()} and the Division Chief</span>
+            <textarea
+              rows={3}
+              value={advice}
+              onChange={(e) => setAdvice(e.target.value)}
+              placeholder="For example: Two people are free. Recommend photo coverage only."
+            />
+          </label>
+          <div className="av-decide-row">
+            <button
+              type="button"
+              className="av-btn disabled:cursor-not-allowed disabled:opacity-40"
+              disabled={missing}
+              onClick={() => save(true)}
+            >
+              Send to {supervisorName()}
+            </button>
+            <button type="button" className="av-btn-ghost disabled:cursor-not-allowed disabled:opacity-40" disabled={missing} onClick={() => save(false)}>
+              Save for later
+            </button>
+          </div>
+          <button type="button" className="av-wk-link" onClick={() => onOpen(ev)}>
+            Open the full form
+          </button>
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** Para sa crew sa field: isang pindot sa susunod na hakbang. */
+function FieldCard({
+  ev,
+  roles,
+  canEdit,
+  sync,
+  onStep,
+  onDelivered,
+  onLink,
+  onOpen,
+}: {
+  ev: AVEvent;
+  roles: string[];
+  canEdit: boolean;
+  sync: SyncBadge;
+  onStep: (ev: AVEvent, key: PipelineKey, next: PipelineState) => void;
+  onDelivered: (ev: AVEvent, day: string) => void;
+  onLink: (ev: AVEvent, link: string) => void;
+  onOpen: (ev: AVEvent) => void;
+}) {
+  const [all, setAll] = useState(false);
+  const [day, setDay] = useState(dayKey(new Date()));
+  const [link, setLink] = useState(ev.link);
+  const steps = stepsFor(streamOfServices(ev.requested), ev.requested);
+  const done = steps.filter((st) => ev.pipeline[st.key] === 'done' || ev.pipeline[st.key] === 'na').length;
+  const next = nextPipelineStep(ev);
+  const cleared = isAuthorised(ev);
+  const badDay = !day || day > dayKey(new Date()) || (!!ev.eventDate && day < dayKey(ev.eventDate));
+  const setStep = (key: PipelineKey, to: PipelineState) => {
+    if (key === 'delivery' && to === 'done') onDelivered(ev, day);
+    else onStep(ev, key, to);
+  };
+  return (
+    <li className="av-card av-wk">
+      <WorkHead ev={ev} sync={sync} />
+      <dl className="av-wk-facts">
+        <dt>Date</dt>
+        <dd>
+          {whenText(ev.eventDate, ev.endDate)}
+          {relativeDay(ev.eventDate) && <b className="av-wk-soon">{relativeDay(ev.eventDate)}</b>}
+        </dd>
+        <dt>Venue</dt>
+        <dd>
+          {ev.venue || 'Not given'} <MapLink venue={ev.venue} />
+        </dd>
+        <dt>Your role</dt>
+        <dd>{roles.join(', ') || <span className="av-dim">Not set</span>}</dd>
+        <dt>Services</dt>
+        <dd>{agreedVolume(ev).join(', ') || 'None listed'}</dd>
+      </dl>
+      <div className="av-wk-f">
+        {!cleared ? (
+          <p className="av-note">
+            Not approved yet: {awaitingWho(ev) ? `with ${ev.approval === 'for-endorsement' ? supervisorName() : ev.approval === 'for-approval' ? 'the Division Chief' : 'the AV team'}` : 'waiting'}. The steps open once it is approved.
+          </p>
+        ) : (
+          <>
+            <div className="av-wk-prog" role="img" aria-label={`${done} of ${steps.length} steps done`}>
+              <span style={{ width: `${Math.round((done / Math.max(1, steps.length)) * 100)}%` }} />
+            </div>
+            <p className="av-note av-dim">
+              {done} of {steps.length} steps done
+            </p>
+            {canEdit && next?.key === 'delivery' && !all && (
+              <label className="av-wk-in is-row">
+                <span>Delivered on</span>
+                <input type="date" value={day} max={dayKey(new Date())} onChange={(e) => setDay(e.target.value)} />
+              </label>
+            )}
+            {canEdit && next && !all && (
+              <button
+                type="button"
+                className="av-btn av-wk-next disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={next.key === 'delivery' && badDay}
+                onClick={() => setStep(next.key, 'done')}
+              >
+                {next.key === 'delivery' ? 'Delivered to the client' : `${next.label}: done`}
+              </button>
+            )}
+            {canEdit && (
+              <button type="button" className="av-wk-link" aria-expanded={all} onClick={() => setAll((v) => !v)}>
+                {all ? 'Hide the other steps' : 'All steps and output link'}
+              </button>
+            )}
+            {canEdit && all && (
+              <>
+                <ul className="av-wk-steps">
+                  {steps.map((st) => (
+                    <li key={st.key}>
+                      <span>{st.label}</span>
+                      <span className="av-seg" role="group" aria-label={st.label}>
+                        {(['not-started', 'in-progress', 'done'] as PipelineState[]).map((to) => (
+                          <button
+                            key={to}
+                            type="button"
+                            data-on={ev.pipeline[st.key] === to ? '1' : '0'}
+                            aria-pressed={ev.pipeline[st.key] === to}
+                            disabled={st.key === 'delivery' && to === 'done' && badDay}
+                            onClick={() => ev.pipeline[st.key] !== to && setStep(st.key, to)}
+                          >
+                            {to === 'not-started' ? 'Not yet' : to === 'in-progress' ? 'Doing' : 'Done'}
+                          </button>
+                        ))}
+                      </span>
+                      {st.key === 'delivery' && ev.pipeline.delivery !== 'done' && (
+                        <label className="av-wk-in is-row">
+                          <span>Delivered on</span>
+                          <input type="date" value={day} max={dayKey(new Date())} onChange={(e) => setDay(e.target.value)} />
+                        </label>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+                <label className="av-wk-in">
+                  <span>Output link</span>
+                  <input type="url" inputMode="url" value={link} onChange={(e) => setLink(e.target.value)} placeholder="Paste the Drive or post link" />
+                </label>
+                <button
+                  type="button"
+                  className="av-btn-ghost disabled:cursor-not-allowed disabled:opacity-40"
+                  disabled={link.trim() === ev.link.trim()}
+                  onClick={() => onLink(ev, link.trim())}
+                >
+                  Save the link
+                </button>
+              </>
+            )}
+            {!canEdit && <p className="av-note av-dim">Only {ev.createdBy || 'the person who logged it'} or the admin can update the steps.</p>}
+          </>
+        )}
+        <button type="button" className="av-wk-link" onClick={() => onOpen(ev)}>
+          Open the full record
+        </button>
+      </div>
+    </li>
+  );
+}
+
+function WorkSection({ title, count, note, children }: { title: string; count: number; note?: string; children: React.ReactNode }) {
+  if (!count) return null;
+  return (
+    <section>
+      <div className="av-sec-row">
+        <div>
+          <h3 className="av-sec-title">
+            {title} <span className="av-wk-ct">{count}</span>
+          </h3>
+          {note && <p className="av-sec-sub">{note}</p>}
+        </div>
+      </div>
+      {children}
+    </section>
+  );
+}
+
+const TRACK_WORD: Record<TrackStep['state'], string> = {
+  done: 'done',
+  now: 'here now',
+  next: 'not yet',
+  skip: 'skipped',
+  stop: 'stopped here',
+  past: 'logged after the event',
+};
+
+/** Ang anim na hakbang bilang isang guhit. Ang mga label ay lumalabas sa malapad na screen. */
+function TrackBar({ steps }: { steps: TrackStep[] }) {
+  return (
+    <ol className="av-tb" aria-label={steps.map((st) => `${st.label}: ${TRACK_WORD[st.state]}`).join(', ')}>
+      {steps.map((st) => (
+        <li key={st.key} data-s={st.state} title={`${st.label}: ${TRACK_WORD[st.state]}${st.on ? `, ${fmtDate(st.on)}` : ''}`}>
+          <i aria-hidden="true" />
+          <span aria-hidden="true">{st.label}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function TrackerRow({
+  row,
+  open,
+  onToggle,
+  children,
+}: {
+  row: TrackRow;
+  open: boolean;
+  onToggle: () => void;
+  children?: React.ReactNode;
+}) {
+  const [full, setFull] = useState(false);
+  const log = row.history.slice().reverse();
+  return (
+    <li className={`av-tk ${open ? 'is-open' : ''}`}>
+      <button type="button" className="av-tk-b" aria-expanded={open} onClick={onToggle}>
+        <span className="t">{row.title}</span>
+        <span className="m">
+          {[row.client, whenText(row.eventDate, row.endDate), row.formOnly ? 'online form' : row.id].filter(Boolean).join(' · ')}
+        </span>
+        <TrackBar steps={row.steps} />
+        <span className="w">
+          <span>{row.line}</span>
+          {row.bucket === 'waiting' && <b>{waitText(row.waited, row.since)}</b>}
+        </span>
+        {(row.urgent || row.flags.length > 0) && (
+          <span className="f">
+            {row.urgent && (
+              <span className="av-state" data-t="bad">
+                <i aria-hidden="true" />
+                {row.urgent}
+              </span>
+            )}
+            {row.flags.map((x) => (
+              <span key={x} className="av-state" data-t="warn">
+                <i aria-hidden="true" />
+                {x}
+              </span>
+            ))}
+          </span>
+        )}
+      </button>
+      {open && (
+        <div className="av-tk-d">
+          <ol className="av-tk-steps">
+            {row.steps.map((st) => (
+              <li key={st.key} data-s={st.state}>
+                <i aria-hidden="true" />
+                <span className="n">{st.label}</span>
+                <span className="d">
+                  {st.note || (st.on ? fmtDate(st.on) : st.state === 'done' ? 'Done, no date on record' : st.state === 'now' ? 'Here now' : st.state === 'stop' ? 'Stopped here' : '')}
+                </span>
+              </li>
+            ))}
+          </ol>
+          <div className="av-tk-x">
+            <dl className="av-wk-facts">
+              <dt>Services</dt>
+              <dd>{row.services.join(', ') || 'None listed'}</dd>
+              <dt>Venue</dt>
+              <dd>
+                {row.venue || 'Not given'} <MapLink venue={row.venue} />
+              </dd>
+              {!row.formOnly && (
+                <>
+                  <dt>Crew</dt>
+                  <dd>{row.crew.join(', ') || 'None yet'}</dd>
+                </>
+              )}
+            </dl>
+            {log.length > 0 && (
+              <div className="av-tk-log">
+                <p className="av-label">What happened</p>
+                <ul>
+                  {(full ? log : log.slice(0, 5)).map((line, i) => {
+                    const l = plainLog(line, callName);
+                    return (
+                      <li key={i}>
+                        <span className="d">{l.when}</span> {l.text}
+                      </li>
+                    );
+                  })}
+                </ul>
+                {log.length > 5 && (
+                  <button type="button" className="av-wk-link" onClick={() => setFull((v) => !v)}>
+                    {full ? 'Show the latest only' : `Show all ${log.length}`}
+                  </button>
+                )}
+              </div>
+            )}
+            {children}
+          </div>
+        </div>
+      )}
+    </li>
+  );
+}
+
+type TrackTab = 'open' | 'done' | 'stopped' | 'skipped';
+
+function TrackerView({
+  rows,
+  names,
+  showSkipped,
+  renderActions,
+}: {
+  rows: TrackRow[];
+  names: TrackNames;
+  showSkipped: boolean;
+  renderActions: (row: TrackRow) => React.ReactNode;
+}) {
+  const [tab, setTab] = useState<TrackTab>('open');
+  const [who, setWho] = useState<'ALL' | Exclude<Holder, 'none'>>('ALL');
+  const [q, setQ] = useState('');
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [limit, setLimit] = useState(20);
+  const held = useMemo(() => countHolders(rows), [rows]);
+  const isOpen = (r: TrackRow) => r.bucket === 'waiting' || r.bucket === 'working';
+  const nDone = rows.filter((r) => r.bucket === 'done').length;
+  const nStopped = rows.filter((r) => r.bucket === 'stopped').length;
+  const nSkipped = rows.filter((r) => r.skipped).length;
+  const words = plainTitle(q).split(' ').filter(Boolean);
+  const list = rows.filter((r) => {
+    if (words.length) {
+      const hay = plainTitle(`${r.title} ${r.client} ${r.venue} ${r.id} ${r.crew.join(' ')} ${r.services.join(' ')}`);
+      // Ang paghahanap ay sa lahat ng request, kahit nasaang tab ka.
+      return words.every((w) => hay.includes(w));
+    }
+    if (tab === 'open') return isOpen(r) && (who === 'ALL' || r.holder === who);
+    if (tab === 'skipped') return r.skipped;
+    return r.bucket === tab;
+  });
+  const go = (t: TrackTab) => {
+    setTab(t);
+    setLimit(20);
+    setOpenId(null);
+  };
+  const short = (s: string) => s.replace(/\s*\(.*\)$/, '');
+  const tabs: [TrackTab, string, number][] = [
+    ['open', 'Open', held.open],
+    ['done', 'Delivered', nDone],
+    ['stopped', 'Did not proceed', nStopped],
+    ...(showSkipped && nSkipped ? [['skipped', 'Not endorsed', nSkipped] as [TrackTab, string, number]] : []),
+  ];
+  const holders: ['ALL' | Exclude<Holder, 'none'>, string, number][] = [
+    ['ALL', 'Everyone', held.open],
+    ['team', short(names.team), held.team],
+    ['srs', short(names.srs), held.srs],
+    ['dc', short(names.dc), held.dc],
+    ['crew', 'the crew', held.crew],
+  ];
+  return (
+    <section className="av-tracker">
+      <div className="av-tracker-top">
+        <label className="av-tracker-q">
+          <Icon name="search" size={16} />
+          <span className="sr-only">Search requests</span>
+          <input value={q} onChange={(e) => (setQ(e.target.value), setLimit(20))} placeholder="Search by event, office, venue or crew" />
+          {q && (
+            <button type="button" aria-label="Clear the search" onClick={() => setQ('')}>
+              <Icon name="close" size={14} />
+            </button>
+          )}
+        </label>
+        {!words.length && (
+          <div className="av-seg" role="group" aria-label="Which requests">
+            {tabs.map(([k, label, n]) => (
+              <button key={k} type="button" data-on={tab === k ? '1' : '0'} aria-pressed={tab === k} onClick={() => go(k)}>
+                {label} {n}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      {!words.length && tab === 'open' && held.open > 0 && (
+        <div className="av-hold" role="group" aria-label="Who has it now">
+          {holders.map(([k, label, n]) => (
+            <button
+              key={k}
+              type="button"
+              data-on={who === k ? '1' : '0'}
+              aria-pressed={who === k}
+              disabled={!n}
+              onClick={() => {
+                setWho(k);
+                setLimit(20);
+              }}
+            >
+              <b>{n}</b>
+              <span>{k === 'ALL' ? 'open requests' : `with ${label}`}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {!words.length && tab === 'skipped' && (
+        <p className="av-note">
+          These reached approval with no endorsement by {names.srs} on record. Requests that were logged after the event are not in
+          this list.
+        </p>
+      )}
+      {list.length ? (
+        <ul className="av-card av-tk-list">
+          {list.slice(0, limit).map((r) => (
+            <TrackerRow key={r.id} row={r} open={openId === r.id} onToggle={() => setOpenId((x) => (x === r.id ? null : r.id))}>
+              {renderActions(r)}
+            </TrackerRow>
+          ))}
+        </ul>
+      ) : (
+        <p className="av-note av-dim av-tk-none">
+          {words.length ? `No request matches “${q.trim()}”.` : tab === 'open' ? 'No open requests. New ones appear here as soon as they are sent.' : 'Nothing here yet.'}
+        </p>
+      )}
+      {list.length > limit && (
+        <button type="button" className="av-btn-ghost w-full justify-center" onClick={() => setLimit((n) => n + 30)}>
+          Show more ({list.length - limit} left)
+        </button>
+      )}
+    </section>
+  );
+}
+
+/* ============================================================ TEAM (v7.5) ===
+   Sino ang nasa AV team, at sino ang makakapag-sign in. Admin lang ang nakakakita.
+   Ang listahan ay nasa Personnel tab; ang server ang nagpapasya at nagtatala kung sino
+   ang nagdagdag. Kailangan ng koneksiyon dito: hindi ito dumadaan sa pila ng offline.
+   ======================================================================== */
+
+interface TeamInfo {
+  people: TeamRow[];
+  /** Mga account na nasa script lang: ang pumipirma ng request, at iba pang admin. */
+  others: { name: string; email: string; role: string }[];
+}
+
+function teamInfoOf(out: any): TeamInfo {
+  const rows = rowsOf(out?.people);
+  const people = readPeople(rows);
+  return {
+    people: people.map((p) => {
+      const r = rows.find((x) => String(x.key ?? '').trim() === p.key) || {};
+      const access = String(r.access || 'none');
+      const setIn = String(r.setIn || '');
+      return {
+        ...p,
+        email: String(r.email || ''),
+        access: access === 'admin' || access === 'staff' ? access : 'none',
+        setIn: setIn === 'team' || setIn === 'script' ? setIn : '',
+      };
+    }),
+    others: rowsOf(out?.others).map((o) => ({ name: String(o.name || ''), email: String(o.email || ''), role: String(o.role || '') })),
+  };
+}
+
+const ACCESS_TEXT: Record<Access, { label: string; does: string }> = {
+  staff: { label: 'AV staff', does: 'Logs requests, edits their own records, and updates the steps of events they are assigned to.' },
+  admin: { label: 'Admin', does: 'Evaluates requests, edits every record, and manages this page.' },
+  none: { label: 'No sign-in', does: 'On the list for assignments and reports only.' },
+};
+
+const monthYear = (d: Date) => d.toLocaleDateString('en-GB', { month: 'short', year: 'numeric' });
+
+type PersonSave = { mode: 'add' | 'edit' | 'remove' | 'back'; key: string } & Partial<PersonForm> & { left?: string };
+
+/** Form para sa isang tao: bagong dagdag, pagbabago, o pag-alis sa team. */
+function PersonSheet({
+  person,
+  people,
+  me,
+  onClose,
+  onSave,
+}: {
+  person: TeamRow | null;
+  people: TeamRow[];
+  /** Ako ba ito? Hindi puwedeng alisin ang sariling access. */
+  me: string;
+  onClose: () => void;
+  onSave: (p: PersonSave) => Promise<string>;
+}) {
+  const isNew = !person;
+  const [f, setF] = useState<PersonForm>({
+    key: person?.key || '',
+    fullName: person?.fullName || '',
+    designation: person?.designation || '',
+    joined: person ? (person.joined ? dayKey(person.joined) : '') : dayKey(new Date()),
+    email: person?.email || '',
+    access: person?.access || 'staff',
+  });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [tried, setTried] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [left, setLeft] = useState(dayKey(new Date()));
+  const bad = checkPerson(f, people, isNew);
+  const self = !!person && person.key === me;
+  const outside = !bad.email && f.email.trim() && !f.email.trim().toLowerCase().endsWith(`@${OFFICE_DOMAIN}`);
+  const set = (k: keyof PersonForm, v: string) => setF((p) => ({ ...p, [k]: v }));
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && !busy && onClose();
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, busy]);
+  const send = async (p: PersonSave) => {
+    setBusy(true);
+    setError('');
+    const msg = await onSave(p);
+    setBusy(false);
+    if (msg) setError(msg);
+    else onClose();
+  };
+  const submit = () => {
+    setTried(true);
+    if (Object.keys(bad).length) return;
+    send({ mode: isNew ? 'add' : 'edit', ...f, email: f.access === 'none' ? '' : f.email.trim() });
+  };
+  const err = (k: keyof PersonForm) => (tried && bad[k] ? <span className="av-wk-bad">{bad[k]}</span> : null);
+  return (
+    <div className="av-evm no-print fixed inset-0 z-[95] flex items-start justify-center overflow-y-auto px-3 py-[6vh]">
+      <div className="fixed inset-0 bg-slate-900/50 animate-fadein" onClick={() => !busy && onClose()} />
+      <div
+        className="av-float animate-riseup relative w-full max-w-xl bg-white"
+        style={{ border: '1px solid var(--rule)' }}
+        role="dialog"
+        aria-modal="true"
+        aria-label={isNew ? 'Add a person' : person.key}
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--rule)] px-6 py-4">
+          <h3 className="av-sec-h">{isNew ? 'Add a person to the AV team' : person.key}</h3>
+          <button type="button" onClick={onClose} aria-label="Close" className="av-iconbtn sm inline-flex shrink-0">
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+        <div className="av-evm-body custom-scrollbar max-h-[66vh] overflow-y-auto">
+          {removing ? (
+            <div className="av-ps p-6">
+              <p className="av-decide-q">Remove {person?.key} from the team?</p>
+              <p className="av-note">
+                {person?.key} can no longer sign in or be assigned to an event. Past records, reports and the IPCR keep the name,
+                and you can add them back at any time.
+              </p>
+              <label className="av-wk-in">
+                <span>Last day on the team</span>
+                <input type="date" value={left} onChange={(e) => setLeft(e.target.value)} />
+              </label>
+            </div>
+          ) : (
+            <div className="av-ps p-6">
+              <label className="av-wk-in">
+                <span>Short name</span>
+                <input
+                  value={f.key}
+                  disabled={!isNew}
+                  onChange={(e) => set('key', e.target.value)}
+                  placeholder="For example: Marx"
+                  autoCapitalize="words"
+                  maxLength={30}
+                />
+                <small>
+                  {isNew
+                    ? 'Used on the board, in the crew lists and in reports. It cannot be changed later.'
+                    : 'Past records use this name, so it stays the same.'}
+                </small>
+                {err('key')}
+              </label>
+              <label className="av-wk-in">
+                <span>Full name</span>
+                <input value={f.fullName} onChange={(e) => set('fullName', e.target.value)} placeholder="As it appears in the IPCR" autoCapitalize="words" />
+                {err('fullName')}
+              </label>
+              <label className="av-wk-in">
+                <span>Position</span>
+                <input
+                  value={f.designation}
+                  onChange={(e) => set('designation', e.target.value)}
+                  placeholder="For example: Audio Visual Aides Technician II"
+                />
+                {err('designation')}
+              </label>
+              <label className="av-wk-in">
+                <span>Joined the team on</span>
+                <input type="date" value={f.joined} onChange={(e) => set('joined', e.target.value)} />
+                <small>Staffing figures before this date do not count this person.</small>
+              </label>
+              <fieldset className="av-wk-q">
+                <legend>What can they do in AV Nexus?</legend>
+                {(['staff', 'admin', 'none'] as Access[]).map((a) => (
+                  <label key={a} className="av-wk-tick is-tall">
+                    <input
+                      type="radio"
+                      name="access"
+                      checked={f.access === a}
+                      disabled={self && a !== 'admin'}
+                      onChange={() => setF((p) => ({ ...p, access: a }))}
+                    />
+                    <span>
+                      <b>{ACCESS_TEXT[a].label}</b>
+                      <small>{ACCESS_TEXT[a].does}</small>
+                    </span>
+                  </label>
+                ))}
+                {self && <p className="av-note av-dim">You cannot take away your own admin access. Another admin can.</p>}
+              </fieldset>
+              {f.access !== 'none' && (
+                <label className="av-wk-in">
+                  <span>Google account they sign in with</span>
+                  <input
+                    type="email"
+                    inputMode="email"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    value={f.email}
+                    onChange={(e) => set('email', e.target.value)}
+                    placeholder={`name@${OFFICE_DOMAIN}`}
+                  />
+                  {outside && (
+                    <small className="is-warn">
+                      This is not an @{OFFICE_DOMAIN} account. Check the spelling: whoever owns it will be able to sign in.
+                    </small>
+                  )}
+                  {err('email')}
+                </label>
+              )}
+              {!isNew && !self && (
+                <button type="button" className="av-wk-link is-stop" onClick={() => setRemoving(true)}>
+                  Remove from the team
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+        <div className="flex items-center justify-between gap-3 border-t border-[var(--rule)] px-6 py-4">
+          <div className="min-w-0">{error && <p className="av-note" style={{ color: 'var(--bad)' }}>{error}</p>}</div>
+          <div className="flex shrink-0 gap-2">
+            <button type="button" className="av-btn-ghost" disabled={busy} onClick={() => (removing ? setRemoving(false) : onClose())}>
+              {removing ? 'Back' : 'Cancel'}
+            </button>
+            {removing ? (
+              <button
+                type="button"
+                className="av-btn is-stop disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={busy || !left}
+                onClick={() => send({ mode: 'remove', key: person!.key, left })}
+              >
+                {busy ? 'Removing…' : `Remove ${person?.key}`}
+              </button>
+            ) : (
+              <button type="button" className="av-btn disabled:cursor-not-allowed disabled:opacity-40" disabled={busy} onClick={submit}>
+                {busy ? 'Saving…' : isNew ? 'Add to the team' : 'Save changes'}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TeamView({
+  info,
+  error,
+  ready,
+  me,
+  onRetry,
+  onOpen,
+  onSave,
+}: {
+  info: TeamInfo | null;
+  error: string;
+  /** Kaya na ba ng naka-deploy na server ang pag-save ng tao (v7.5)? */
+  ready: boolean;
+  me: string;
+  onRetry: () => void;
+  onOpen: (person: TeamRow | null) => void;
+  onSave: (p: PersonSave) => Promise<string>;
+}) {
+  const [backing, setBacking] = useState('');
+  const [backError, setBackError] = useState('');
+  // Habang wala pa ang sagot ng server: ang listahang nasa app na, walang account.
+  const people: TeamRow[] = info?.people || PEOPLE.map((p) => ({ ...p, email: '', access: 'none' as Access, setIn: '' as const }));
+  const now = people.filter((p) => p.team && p.active);
+  const past = people.filter((p) => p.team && !p.active);
+  const canEdit = ready && !!info;
+  const row = (p: TeamRow, right: React.ReactNode, sub?: string) => {
+    const lacking = [!p.fullName && 'full name', !p.designation && 'position'].filter(Boolean).join(' and ');
+    return (
+      <>
+        <Avatar name={p.key} className="h-10 w-10 text-[15px]" />
+        <span className="main">
+          <span className="t">
+            {p.key}
+            {p.key === me && <em>you</em>}
+          </span>
+          <span className="m">{[p.fullName, p.designation].filter(Boolean).join(' · ') || 'No details yet'}</span>
+          {lacking && p.active && <span className="w">Add the {lacking}. The IPCR needs it.</span>}
+        </span>
+        <span className="acc">
+          {sub ? (
+            <span>{sub}</span>
+          ) : info ? (
+            <>
+              <b>{ACCESS_TEXT[p.access].label}</b>
+              {p.email && <span>{p.email}</span>}
+            </>
+          ) : null}
+          {!sub && p.joined && <span>Joined {monthYear(p.joined)}</span>}
+        </span>
+        {right}
+      </>
+    );
+  };
+  return (
+    <div className="av-work av-team">
+      {!ready && (
+        <Notice tone="warn">
+          <b>Adding people here needs the v7.5 AVNexus.gs.</b> Once it is deployed, this page can add, edit and remove people. Until
+          then, the list below is view only.
+        </Notice>
+      )}
+      {error && (
+        <Notice tone="bad">
+          {error}{' '}
+          <button type="button" className="av-wk-link" onClick={onRetry}>
+            Try again
+          </button>
+        </Notice>
+      )}
+      <section>
+        <div className="av-sec-row">
+          <div>
+            <h2 className="av-sec-title">
+              On the team <span className="av-wk-ct">{now.length}</span>
+            </h2>
+            <p className="av-sec-sub">Everyone here can be assigned to events. A new person shows up in every list right away.</p>
+          </div>
+          <button
+            type="button"
+            className="av-btn inline-flex items-center gap-2 disabled:cursor-not-allowed disabled:opacity-40"
+            disabled={!canEdit}
+            onClick={() => onOpen(null)}
+          >
+            <Icon name="plus" size={16} stroke={2.2} />
+            Add a person
+          </button>
+        </div>
+        <ul className="av-card av-team-list">
+          {now.map((p) => (
+            <li key={p.key}>
+              <button type="button" disabled={!canEdit} onClick={() => onOpen(p)} aria-label={`Edit ${p.key}`}>
+                {row(p, canEdit ? <span className="go">Edit</span> : null)}
+              </button>
+            </li>
+          ))}
+        </ul>
+      </section>
+      {past.length > 0 && (
+        <section>
+          <h3 className="av-sec-title">
+            No longer on the team <span className="av-wk-ct">{past.length}</span>
+          </h3>
+          <p className="av-sec-sub">Their past records stay. They cannot sign in.</p>
+          {backError && <p className="av-note" style={{ color: 'var(--bad)' }}>{backError}</p>}
+          <ul className="av-card av-team-list">
+            {past.map((p) => (
+              <li key={p.key}>
+                <div className="r">
+                  {row(
+                    p,
+                    canEdit ? (
+                      <button
+                        type="button"
+                        className="av-btn-ghost disabled:opacity-40"
+                        disabled={!!backing}
+                        onClick={async () => {
+                          setBacking(p.key);
+                          setBackError(await onSave({ mode: 'back', key: p.key }));
+                          setBacking('');
+                        }}
+                      >
+                        {backing === p.key ? 'Adding…' : 'Add back'}
+                      </button>
+                    ) : null,
+                    p.left ? `Last day ${fmtDate(p.left)}` : 'Last day not recorded'
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {info && info.others.length > 0 && (
+        <section>
+          <h3 className="av-sec-title">Other accounts</h3>
+          <p className="av-sec-sub">
+            These are set in the script, not here. {supervisorName()} and the Division Chief sign requests, so nobody can change their
+            accounts from the dashboard.
+          </p>
+          <ul className="av-card av-team-list">
+            {info.others.map((o) => (
+              <li key={o.email}>
+                <div className="r">
+                  <Avatar name={o.role === 'srs' ? supervisorName().replace(/^ma'am /i, '') : o.name} className="h-10 w-10 text-[15px]" />
+                  <span className="main">
+                    <span className="t">{o.role === 'srs' ? supervisorName() : o.name}</span>
+                    <span className="m">{o.email}</span>
+                  </span>
+                  <span className="acc">
+                    <b>{ROLE_LABEL[o.role] || o.role}</b>
+                    <span>{o.role === 'srs' ? 'Endorses requests' : o.role === 'dc' ? 'Approves requests' : ''}</span>
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+    </div>
+  );
+}
+
 /** Ano ang nakikita ng bawat role sa nav. Ang can() at ang server pa rin ang hukom. */
 const NAV_FOR_ROLE: Record<string, ViewKey[]> = {
-  staff: ['events', 'production', 'pulse', 'reports', 'portfolio', 'gatepass'],
-  evaluator: ['events', 'production', 'pulse', 'compliance', 'accomplishments', 'reports', 'portfolio', 'gatepass'],
-  srs: ['events', 'production', 'pulse', 'compliance', 'accomplishments', 'reports'],
-  dc: ['events', 'compliance', 'accomplishments'],
+  staff: ['work', 'tracker', 'events', 'production', 'pulse', 'reports', 'portfolio', 'gatepass'],
+  evaluator: ['work', 'tracker', 'events', 'production', 'pulse', 'compliance', 'accomplishments', 'reports', 'portfolio', 'gatepass'],
+  srs: ['work', 'tracker', 'events', 'production', 'pulse', 'compliance', 'accomplishments', 'reports'],
+  dc: ['work', 'tracker', 'events', 'compliance', 'accomplishments'],
 };
 
 /* ---------------------------------------------------------- STAGE (v7.1) -- */
-/** Ang crew lineup sa hero. Display lamang: ang estado ay galing sa tallyOf. */
-const STAGE_LINEUP: { name: string; src: string }[] = [
-  { name: 'Xyrus', src: '/crew/xyrus-stage.webp' },
-  { name: 'Marx', src: '/crew/marx-stage.webp' },
-  { name: 'Reiner', src: '/crew/reiner-stage.webp' },
-  { name: 'Pat', src: '/crew/pat-stage.webp' },
-];
 const LAMP_LABEL: Record<TallyState, string> = { live: 'On site', progress: 'In progress', off: 'Available' };
 
-function StageLineup({ stateOf }: { stateOf: (name: string) => TallyState }) {
+/**
+ * v7.5: COVER PHOTO sa halip na larawan ng bawat tao. Para palitan, i-upload ang bagong
+ * kuha sa public/ na may parehong pangalan: cover-1800.webp (laptop) at cover-900.webp (phone).
+ */
+function StageCover() {
   return (
-    <div className="av-stage-media" aria-label="Crew status">
-      {STAGE_LINEUP.map((p, i) => {
-        const st = stateOf(p.name);
-        return (
-          <figure key={p.name} className="av-stage-fig" data-s={st} style={{ '--i': i } as React.CSSProperties}>
-            <img src={p.src} alt="" decoding="async" />
-            <span className="lamp">
-              <i aria-hidden="true" />
-              {p.name}
-              <em> · {LAMP_LABEL[st]}</em>
-            </span>
-          </figure>
-        );
-      })}
-    </div>
+    <picture className="av-stage-media" aria-hidden="true">
+      <source media="(max-width: 767px)" srcSet="/cover-900.webp" />
+      <img src="/cover-1800.webp" alt="" decoding="async" />
+    </picture>
   );
 }
 
@@ -13610,31 +15326,41 @@ function StageHud({ live }: { live: number }) {
   );
 }
 
-/** v7.4: ang crew bilang maliliit na tally chip — para sa mga pahinang may slate at walang Stage. */
+/** Ang crew bilang maliliit na tally chip: initials at ilaw kung nasa event o may ginagawa. */
 function StageCrew({ stateOf }: { stateOf: (name: string) => TallyState }) {
+  const names = TEAM.map((t) => t.name);
+  // Hanggang walo ang kasya sa ulo ng pahina; ang iba ay bilang na lang.
+  const shown = names.length > 8 ? names.slice(0, 7) : names;
   return (
     <div className="av-crew" aria-label="Crew status">
-      {STAGE_LINEUP.map((p) => {
-        const st = stateOf(p.name);
+      {shown.map((n) => {
+        const st = stateOf(n);
         return (
-          <span key={p.name} className="av-crew-c" data-s={st} title={`${p.name} · ${LAMP_LABEL[st]}`}>
-            <span className="ph">
-              <img src={p.src} alt="" decoding="async" />
+          <span key={n} className="av-crew-c" data-s={st} title={`${n} · ${LAMP_LABEL[st]}`}>
+            <span className="ph" aria-hidden="true">
+              {monogram(n, names)}
             </span>
             <i aria-hidden="true" />
             <span className="sr-only">
-              {p.name}: {LAMP_LABEL[st]}
+              {n}: {LAMP_LABEL[st]}
             </span>
           </span>
         );
       })}
+      {names.length > shown.length && (
+        <span className="av-crew-c" title={names.slice(shown.length).join(', ')}>
+          <span className="ph">+{names.length - shown.length}</span>
+        </span>
+      )}
     </div>
   );
 }
 
 /** Mga pahina ng ulat: maikling slate, hindi ang buong Stage. */
-const SLATE_VIEWS: ViewKey[] = ['compliance', 'accomplishments', 'reports', 'pulse'];
+const SLATE_VIEWS: ViewKey[] = ['work', 'tracker', 'team', 'compliance', 'accomplishments', 'reports', 'pulse'];
 const SLATE_EYEBROW: Partial<Record<ViewKey, string>> = {
+  tracker: 'Operations · Every AV request',
+  team: 'Systems · AV team and accounts',
   compliance: 'Assurance · AV Services Procedures Manual, PM-CRPD-AV-08-04 Rev 7',
   accomplishments: 'Assurance · Monthly AV services report',
   reports: 'Assurance · IPCR and SPMS attachments',
@@ -13648,6 +15374,8 @@ const NAV_GROUPS: { title: string; items: { key: ViewKey; icon: IconName }[] }[]
   {
     title: 'Operations',
     items: [
+      { key: 'work', icon: 'work' },
+      { key: 'tracker', icon: 'track' },
       { key: 'events', icon: 'events' },
       { key: 'production', icon: 'production' },
       { key: 'pulse', icon: 'archive' },
@@ -13664,6 +15392,7 @@ const NAV_GROUPS: { title: string; items: { key: ViewKey; icon: IconName }[] }[]
   {
     title: 'Systems',
     items: [
+      { key: 'team', icon: 'team' },
       { key: 'portfolio', icon: 'services' },
       { key: 'gatepass', icon: 'gatepass' },
     ],
@@ -13703,7 +15432,8 @@ function AppMain() {
   /** Ang events mula sa sheet. Ang ipinapakita (`events`) ay ito + ang nasa pila sa device. */
   const [rawEvents, setRawEvents] = useState<AVEvent[]>([]);
   const [hiddenIds, setHiddenIds] = useState<string[]>([]);
-  const [assignments, setAssignments] = useState<Assignment[]>([]);
+  /** Ang crew mula sa sheet. Ang ipinapakita (`assignments`) ay ito + ang nasa pila sa device. */
+  const [rawAssignments, setAssignments] = useState<Assignment[]>([]);
   const [evModal, setEvModal] = useState<{
     open: boolean;
     editing: AVEvent | null;
@@ -13766,7 +15496,7 @@ function AppMain() {
   }, [theme]);
   // COMPLIANCE PERIOD — lahat ng numero sa Compliance ay para sa panahong ito.
   const [cPeriod, setCPeriod] = useState<PeriodKey>('year');
-  const pRange = useMemo(() => periodRange(cPeriod), [cPeriod]);
+  const [cYearPick, setCYear] = useState<number | null>(null);
   // FORMS — AV Request Form at CSM Form (FormsBridge.gs).
   const [intake, setIntake] = useState<IntakeRequest[]>([]);
   const [csmRows, setCsmRows] = useState<CSMResponse[]>([]);
@@ -13862,6 +15592,10 @@ function AppMain() {
     clientId?: string;
   } | null>(null);
   const [healthChecked, setHealthChecked] = useState(false);
+  /** v7.5: bersyon ng naka-deploy na AVNexus.gs (705 = v7.5). 0 hangga't hindi pa alam. */
+  const [serverVersion, setServerVersion] = useState(readServerVersion);
+  const serverV = useRef(serverVersion);
+  serverV.current = serverVersion;
   /**
    * Ang toast ay nawawala sa loob ng ilang segundo. Ang mga error na
    * kailangan pang basahin at ayusin ay dapat manatili sa screen.
@@ -13920,11 +15654,21 @@ function AppMain() {
       // v7.3: luma pa ba ang naka-deploy na AVNexus.gs? Ang na-paste na code ay hindi
       // tumatakbo hangga't walang "New version" sa deployment — kaya sinasabi rito.
       const bv = String(out?.version || '').match(/v(\d+)(?:\.(\d+))?/);
-      if (bv && (Number(bv[1]) < 7 || (Number(bv[1]) === 7 && Number(bv[2] || 0) < 3))) {
+      const bn = bv ? Number(bv[1]) * 100 + Number(bv[2] || 0) : 0;
+      if (bn) {
+        setServerVersion(bn);
+        try {
+          window.localStorage.setItem(SERVER_V_KEY, String(bn));
+        } catch {
+          /* private mode */
+        }
+      }
+      if (bn && bn < SERVER_75) {
         out.problems = [
-          `The live AVNexus.gs is an older version (${out.version}). Until it is updated, edits to venue, title and dates ` +
-            'do not save, and request letters over 100 KB are refused.\n' +
-            'In Apps Script: paste the v7.3 code.gs and save, then Deploy → Manage deployments → ✏️ → ' +
+          `The live AVNexus.gs is an older version (${out.version}). Until v7.5 is deployed, the server itself does not stop ` +
+            'a request from skipping the Supervising SRS, does not check for duplicates, and refuses a save when two people ' +
+            'save at the same moment.\n' +
+            'In Apps Script: paste the v7.5 AVNexus.gs and save, then Deploy → Manage deployments → ✏️ → ' +
             'Version: New version → Deploy, on both deployments.',
           ...(out.problems || []),
         ];
@@ -14142,14 +15886,39 @@ function AppMain() {
         }
         // auth = mag-sign in muli (nananatili sa pila); setup = mali ang backend
         // (nananatili, 'failed'); server = tinanggihan talaga ang pagbabago.
+        // v7.5: busy = may ibang nagse-save o sandaling pumalya ang Google. Hindi ito
+        // pagtanggi, kaya nananatili sa pila at inuulit. Ang "busy" mismo ay siguradong
+        // walang naisulat; ang iba ay hindi sigurado, kaya sinisilip muna ang sheet.
+        const busy = out.busy === true || (!out.needsSignIn && !out.serverError && isTransientServerError(String(out.error || '')));
         throw new NetError(
-          out.needsSignIn ? 'auth' : out.serverError ? 'setup' : 'server',
-          out.error || 'The server rejected this change.'
+          out.needsSignIn ? 'auth' : out.serverError ? 'setup' : busy ? 'busy' : 'server',
+          busy ? 'The sheet is busy with another save. It will be tried again.' : out.error || 'The server rejected this change.',
+          0,
+          busy && !out.busy && !/lock/i.test(String(out.error || ''))
         );
       }
       return out;
     },
     [actor, endSession]
+  );
+
+  /**
+   * v7.5: diretsong tawag sa server (import, email) na hindi dumadaan sa pila. Inuulit
+   * kapag abala ang sheet; iisang opId sa bawat ulit, para walang doble.
+   */
+  const callServer = useCallback(
+    async (body: Record<string, unknown>, opts: NetOptions = {}) => {
+      const once = { ...body, opId: newOpId() };
+      for (let i = 0; ; i++) {
+        try {
+          return await authedPost(once, opts);
+        } catch (err) {
+          if (!(err instanceof NetError) || err.kind !== 'busy' || i >= 3) throw err;
+          await new Promise((r) => setTimeout(r, 2500 + i * 1500));
+        }
+      }
+    },
+    [authedPost]
   );
 
   const [outputs, setOutputs] = useState<Output[]>([]);
@@ -14163,7 +15932,7 @@ function AppMain() {
 
   const [openApp, setOpenApp] = useState<SystemApp | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [drawerPerson, setDrawerPerson] = useState<{ name: string; image: string } | null>(null);
+  const [drawerPerson, setDrawerPerson] = useState<{ name: string } | null>(null);
   const [toasts, setToasts] = useState<{ id: number; text: string; tone: string }[]>([]);
 
   // SYNC QUEUE — ang pila ng mga pagsulat, naka-imbak sa device (tingnan sa itaas).
@@ -14202,6 +15971,41 @@ function AppMain() {
     () => overlayEvents(rawEvents, queue, settled, hiddenIds),
     [rawEvents, queue, settled, hiddenIds]
   );
+
+  /**
+   * v7.5: pati ang crew ay lumalabas agad pagka-save. Dati, ang event lang ang
+   * ipinapatong; ang crew ay bumabalik sa luma hanggang sa susunod na kuha — mukhang
+   * hindi nag-save, kaya sine-save ulit.
+   */
+  const assignments = useMemo<Assignment[]>(() => {
+    const now = new Map<string, CrewRow[]>();
+    settled.forEach((x) => x.crew && now.set(x.crew.eventId, x.crew.rows));
+    queue.forEach((op) => {
+      if (op.action === 'setAssignments') now.set(String(op.body.eventId || ''), rowsOf(op.body.rows) as CrewRow[]);
+      else if (op.action === 'addEvent' && op.event && op.roster) now.set(op.event.id, op.roster);
+    });
+    if (!now.size) return rawAssignments;
+    const out = rawAssignments.filter((a) => !now.has(a.eventId));
+    now.forEach((rows, eventId) =>
+      rows.forEach((r, i) => {
+        const was = rawAssignments.find(
+          (a) => a.eventId === eventId && a.personnel.toLowerCase() === String(r.personnel).toLowerCase()
+        );
+        out.push({
+          id: was?.id || `${LOCAL_PREFIX}ASG-${eventId}-${i}`,
+          eventId,
+          eventTitle: was?.eventTitle || '',
+          personnel: r.personnel,
+          roles: r.roles,
+          status: r.status,
+          dateAssigned: was?.dateAssigned ?? new Date(),
+          dateCompleted: was?.dateCompleted ?? null,
+          remarks: was?.remarks || '',
+        });
+      })
+    );
+    return out;
+  }, [rawAssignments, queue, settled]);
 
   /** Nasa pila pa ba ang event — at bakit. */
   const syncByEvent = useMemo(() => {
@@ -14393,6 +16197,10 @@ function AppMain() {
     [toast, applyCoverage, feedOk, feedFailed]
   );
 
+  /** v7.5: ilang event ang huling nabasa, at ilang sunod na blangkong sagot na (sheetProblem). */
+  const sheetCount = useRef(0);
+  const emptyReads = useRef(0);
+
   /**
    * Inilalapat ang sagot ng ?sheet=all — mula sa live na kuha O sa kopyang
    * naka-imbak sa device. Ang sirang hilera ay nilalaktawan (rowsOf).
@@ -14489,6 +16297,7 @@ function AppMain() {
           .reverse()
       );
       // Ang pila sa device ay ipinapatong sa `events` (overlayEvents), hindi dito.
+      sheetCount.current = sheetEvents.length;
       setRawEvents(visibleEvents(sheetEvents));
 
       setRequests(
@@ -14585,6 +16394,11 @@ function AppMain() {
       });
       // Walang nagbago → walang re-render ng buong dashboard.
       if (text !== lastText.current.prod) {
+        // v7.5: kapag error o kulang ang sagot, huwag galawin ang nasa screen. Dati,
+        // nabubura muna ang lahat ng event bago lumabas ang mensahe ng error.
+        emptyReads.current = Array.isArray(raw?.events) && raw.events.length === 0 ? emptyReads.current + 1 : 0;
+        const problem = sheetProblem(raw, sheetCount.current, emptyReads.current);
+        if (problem) throw new NetError('server', problem);
         const ok = applyProduction(raw);
         lastText.current.prod = text;
         if (ok) writeSnap('prod', text);
@@ -14657,18 +16471,22 @@ function AppMain() {
         }
         return rest;
       });
-      if (op.event) {
+      const crewDone =
+        op.action === 'setAssignments'
+          ? { eventId: String(op.body.eventId || ''), rows: rowsOf(op.body.rows) as CrewRow[] }
+          : undefined;
+      if (op.event || crewDone) {
         const ev = op.event;
         setSettled((prev) => [
           ...prev,
-          { at: Date.now(), create: op.action === 'addEvent', event: ev, realId: realId || undefined },
+          { at: Date.now(), create: op.action === 'addEvent', event: ev, realId: realId || undefined, crew: crewDone },
         ]);
       }
       const fields = (op.body.payload || op.body.patch || {}) as Record<string, unknown>;
       const status = String(fields.approvalStatus || '');
       if (op.notice === 'event-create') {
         if (out?.recovered) toast('Event saved — confirmed in the sheet after a dropped connection', 'ok');
-        else if (out?.emailed) toast(`Event created — approval email sent to ${out.emailTo || 'the Division Chief'}`, 'ok');
+        else if (out?.emailed) toast(`Event created and sent to ${supervisorName()}. Email sent to ${out.emailTo || 'her'}`, 'ok');
         else toast(status === 'For Evaluation' ? 'Event created — queued for AV evaluation' : 'Event created', 'ok');
         if (out?.emailError) {
           setLastError({
@@ -14677,8 +16495,20 @@ function AppMain() {
           });
         }
       } else if (op.notice === 'event-update') {
-        if (out?.emailed) toast(`Event updated — email sent to ${out.emailTo}`, 'ok');
-        else toast(status === 'For Evaluation' ? 'Saved — still with the AV Team for evaluation' : 'Event updated', 'ok');
+        // v7.5: sinasabi kung nasaan na ang request, hindi lang "updated".
+        const next =
+          status === 'For Endorsement'
+            ? `Sent to ${supervisorName()} for endorsement`
+            : status === 'For Approval'
+            ? 'Endorsed. It is now with the Division Chief'
+            : status === 'Approved'
+            ? 'Approved. The AV team can proceed'
+            : status === 'For Evaluation'
+            ? 'Returned to the AV team for evaluation'
+            : status
+            ? `Recorded as ${status.toLowerCase()}`
+            : 'Saved';
+        toast(out?.emailed ? `${next}. Email sent to ${out.emailTo}` : next, 'ok');
         if (out?.emailError) {
           setLastError({ what: 'Approval email', detail: `The change was saved, but no email went out. ${out.emailError}` });
         }
@@ -14724,7 +16554,14 @@ function AppMain() {
       // pagitan ng subok (hanggang 5 minuto). Tumitigil lang kapag mali ang setup
       // ng backend o tiyak na tinanggihan ang address (hal. HTTP 404).
       const failed = kind === 'setup' || (kind === 'http' && !isRetryable(err));
-      const ambiguous = op.ambiguous || (err instanceof NetError && err.ambiguous);
+      const maybeSaved = err instanceof NetError && err.ambiguous;
+      const ambiguous = op.ambiguous || maybeSaved;
+      // v7.5: bagong record na baka nakarating na — bigyan muna ng oras ang server
+      // (tingnan ang UNSURE_MS). Sinisilip ang sheet habang naghihintay.
+      const unsureUntil =
+        maybeSaved && op.probe ? Date.now() + (kind === 'timeout' ? UNSURE_MS.timeout : UNSURE_MS.other) : op.unsureUntil;
+      // Abala lang ang sheet: ulitin agad, hindi kailangang humaba ang pagitan.
+      const wait = !counts ? 0 : kind === 'busy' ? 2000 + Math.round(Math.random() * 3000) : backoffMs(attempts, 2000, 300000);
       commitQueue((list) =>
         list.map(
           (o): SyncOp =>
@@ -14733,9 +16570,10 @@ function AppMain() {
                   ...o,
                   state: failed ? 'failed' : 'queued',
                   attempts,
-                  nextAt: Date.now() + (counts ? backoffMs(attempts, 2000, 300000) : 0),
+                  nextAt: Date.now() + wait,
                   lastError: msg,
                   ambiguous,
+                  unsureUntil,
                   sendingSince: undefined,
                 }
               : o
@@ -14770,7 +16608,13 @@ function AppMain() {
             // Naputol habang ipinapadala (sinara ang tab, namatay ang baterya):
             // baka naisulat na, kaya susuriin muna ang sheet bago ulitin.
             if (o.state === 'sending' && (o.sendingSince || 0) < now - 45000) {
-              return { ...o, state: 'queued', ambiguous: true, sendingSince: undefined };
+              return {
+                ...o,
+                state: 'queued',
+                ambiguous: true,
+                unsureUntil: (o.sendingSince || now) + UNSURE_MS.timeout,
+                sendingSince: undefined,
+              };
             }
             // "Retry now" o bumalik ang internet: subukan agad ang lahat.
             if (force && o.state !== 'sending') {
@@ -14792,8 +16636,19 @@ function AppMain() {
             if (op.ambiguous && op.probe) {
               const found = await probeExisting(op.probe);
               if (found) out = { ok: true, id: found, recovered: true };
+              // v7.5: wala pa sa sheet, pero baka tinatapos pa ng server ang naunang
+              // padala. Sumilip ulit maya-maya; huwag munang magpadala ng pangalawa.
+              // (Ang v7.5 na server ay nakakakilala ng ulit, kaya hindi na kailangang maghintay.)
+              else if (serverV.current < SERVER_75 && (op.unsureUntil || 0) > Date.now()) {
+                commitQueue((list) =>
+                  list.map((o): SyncOp =>
+                    o.id === op.id ? { ...o, state: 'queued', nextAt: Date.now() + 12000, sendingSince: undefined } : o
+                  )
+                );
+                continue;
+              }
             }
-            if (!out) out = await authedPost(op.body, { retries: 0, timeoutMs: 45000 });
+            if (!out) out = await authedPost({ ...op.body, opId: op.id }, { retries: 0, timeoutMs: 45000 });
             onOpDone(op, out);
           } catch (err) {
             onOpError(op, err);
@@ -14884,7 +16739,9 @@ function AppMain() {
     (
       form: Record<string, string>,
       id: string | null,
-      roster?: { personnel: string; roles: string[]; status: string }[]
+      roster?: CrewRow[],
+      /** v7.5: ang laman noong binuksan ang form. Ang binago lang ang ipinapadala. */
+      opened?: { fields: Record<string, string>; crew: CrewRow[]; record: AVEvent }
     ) => {
       if (!PROD_CONFIGURED) {
         toast('Set PROD_SCRIPT_URL in App.tsx first.', 'err');
@@ -14901,112 +16758,319 @@ function AppMain() {
       const statusKey = classifyApproval(form.approvalStatus);
       const normalisedStatus = SERVER_STATUS[statusKey];
 
-      const payload = {
-        title: form.title,
-        client: form.client,
-        clientType: form.clientType,
-        venue: form.venue,
-        dateRequested: form.dateRequested,
-        eventDate: form.eventDate,
-        endDate: form.endDate,
-        requestedServices: form.requestedServices,
-        agreedServices: form.agreedServices || '',
-        reopen: form.reopen === 'yes',
-        requestLetter: letterOf(form.requestLetter),
-        deliveredServices: form.deliveredServices,
-        reason: form.reason,
-        approvalStatus: normalisedStatus,
+      const toServer = (x: Record<string, string>): Record<string, unknown> => ({
+        title: x.title,
+        client: x.client,
+        clientType: x.clientType,
+        venue: x.venue,
+        dateRequested: x.dateRequested,
+        eventDate: x.eventDate,
+        endDate: x.endDate,
+        requestedServices: x.requestedServices,
+        agreedServices: x.agreedServices || '',
+        reopen: x.reopen === 'yes',
+        requestLetter: letterOf(x.requestLetter),
+        deliveredServices: x.deliveredServices,
+        reason: x.reason,
+        approvalStatus: SERVER_STATUS[classifyApproval(x.approvalStatus)],
         // AV TRIAGE — ang rekomendasyon ng team. Ito ang isinisingit ng
         // backend sa asul na kahon ng approval email.
-        approvalRemarks: form.approvalRemarks || '',
-        priority: classifyPriority(form.priority),
-        leadPersonnel: form.lead,
-        team: form.team,
+        approvalRemarks: x.approvalRemarks || '',
+        priority: classifyPriority(x.priority),
+        leadPersonnel: x.lead,
+        team: x.team,
         ...Object.fromEntries(
-          PIPELINE_STEPS.map((st) => [stepField(st.key), form[stepField(st.key)] || ''])
+          PIPELINE_STEPS.map((st) => [stepField(st.key), x[stepField(st.key)] || ''])
         ),
-        clientTier: form.clientTier || '',
-        urgentNote: form.urgentNote || '',
-        targetDate: form.targetDate,
-        dateDelivered: form.dateDelivered,
-        csm: form.csm,
-        link: form.link,
-        remarks: form.remarks,
-      };
+        clientTier: x.clientTier || '',
+        urgentNote: x.urgentNote || '',
+        targetDate: x.targetDate,
+        dateDelivered: x.dateDelivered,
+        csm: x.csm,
+        link: x.link,
+        remarks: x.remarks,
+      });
+      const payload = toServer(form);
+      const dKey = form._draftKey || draftKeyFor(id);
+      const hand = handOf(myRole, evaluator);
 
-      /**
-       * Ang DC at SRS ay nag-a-aprub lamang — hindi sila nag-e-edit ng
-       * nilalaman. Kapag ipinadala natin ang buong form sa pangalan nila,
-       * tatanggihan ito ng server ("Approvers may approve or decline, but may
-       * not edit the record itself"). Kaya ang ipinapadala nila ay ang
-       * desisyon lamang, at ang dahilan nito. Hindi kasama ang AV
-       * recommendation — hindi 'yon sa kanila.
-       */
-      const approverPatch = {
-        approvalStatus: normalisedStatus,
-        reason: form.reason,
-        // Kapag tinanggihan, nililinis ng server ang agreed at delivered —
-        // walang ipinangako sa isang tinanggihang request.
-        actor,
-      };
+      /* ------------------------------------------------- UMIIRAL NA RECORD -- */
+      if (id) {
+        const was = opened?.record ?? null;
+        const now = events.find((e) => e.id === id) ?? was;
+        if (!now) {
+          toast('That record is no longer in the sheet. Refresh, then try again.', 'err');
+          return;
+        }
+        /**
+         * v7.5 — ANG BINAGO LANG ANG IPINAPADALA. Dati, buong form (35 field) ang
+         * isinusulat kahit isa lang ang binago: bumabalik ang status na inilipat na ng
+         * iba, at hindi mabasa sa Action Log kung ano talaga ang nagbago.
+         */
+        const before = opened ? toServer(opened.fields) : {};
+        const text = (x: Record<string, unknown>) =>
+          Object.fromEntries(Object.entries(x).map(([k, v]) => [k, v && typeof v === 'object' ? JSON.stringify(v) : String(v ?? '')]));
+        const mine = text(payload);
+        const crewChanged = !!roster && !!opened && !canDecide(myRole) && !sameCrew(opened.crew, roster);
+        const keys = withCompanions(
+          changedKeys(text(before), mine).filter((k) => k !== 'leadPersonnel' && k !== 'team')
+        ).filter((k) => payload[k] !== undefined);
+        const real = keys.filter((k) => k !== 'reopen');
+        if (!real.length && !crewChanged) {
+          writeDraft(dKey, null);
+          setEvModal({ open: false, editing: null });
+          toast('Nothing was changed, so nothing was saved.', 'info');
+          return;
+        }
+        // Ang yugto ay sinusuri laban sa PINAKABAGONG record, hindi sa nasa form.
+        if (keys.includes('approvalStatus') && !canMove(hand, now.approval, statusKey)) {
+          toast(`${whyLocked(hand, now.approval, supervisorName())} Nothing was saved; your other changes are kept as a draft.`, 'err');
+          return;
+        }
 
-      const body = id
-        ? {
-            action: 'updateEvent',
-            id,
-            patch: canDecide(myRole) ? approverPatch : { ...payload, actor },
+        // May ibang nagbago ng parehong field habang nakabukas ang form?
+        const latest = fieldsOf(now);
+        const clash = was ? conflicts(fieldsOf(was), { ...fieldsOf(was), ...Object.fromEntries(keys.map((k) => [k, mine[k]])) }, latest) : [];
+        if (
+          clash.length &&
+          !window.confirm(
+            `Someone else changed this record while you had it open.\n\n` +
+              clash
+                .slice(0, 5)
+                .map((k) => `${fieldLabel(k)}: now “${latest[k] || 'blank'}”, yours “${mine[k] || 'blank'}”`)
+                .join('\n') +
+              '\n\nOK saves yours. Cancel opens the latest record; your changes are kept as a draft.'
+          )
+        ) {
+          setEvModal({ open: false, editing: null });
+          setTimeout(() => setEvModal({ open: true, editing: now }), 60);
+          return;
+        }
+
+        const patch: Record<string, unknown> = Object.fromEntries(keys.map((k) => [k, payload[k]]));
+        const title = form.title || now.title || 'event';
+        const ops: SyncOp[] = [];
+        let crewRows: CrewRow[] | null = null;
+        if (crewChanged && roster && opened) {
+          // Pinagsasama ang binago ko at ang inilagay ng iba — pinapalitan ng server ang buong crew.
+          const there = assignments
+            .filter((a) => a.eventId === id)
+            .map((a) => ({ personnel: a.personnel, roles: a.roles, status: a.status }));
+          const merged = mergeCrew(opened.crew, roster, there);
+          if (!sameCrew(merged, there)) {
+            crewRows = merged;
+            patch.leadPersonnel = merged[0]?.personnel || '';
+            patch.team = merged.map((c) => c.personnel).join(', ');
           }
-        : { action: 'addEvent', payload: { ...payload, actor } };
+        }
+        let stash: string | null = null;
+        try {
+          stash = slimDraft(window.localStorage.getItem(dKey));
+        } catch {
+          /* private mode */
+        }
+        // Ang pila na ang may hawak ng datos; kapag tinanggihan ng server, ibabalik ang draft.
+        writeDraft(dKey, null);
+        const after = withChanges(now, eventFromForm({ ...form, lead: String(patch.leadPersonnel ?? now.lead), team: String(patch.team ?? now.team) }, id, now, myName), Object.keys(patch));
+        if (Object.keys(patch).some((k) => k !== 'reopen')) {
+          ops.push(
+            makeOp(
+              'updateEvent',
+              {
+                action: 'updateEvent',
+                id,
+                patch,
+                // Ang alam kong laman ng sheet. Tatanggihan ng v7.5 na server kapag iba na (clashOf_).
+                base: Object.fromEntries(Object.keys(patch).filter((k) => k in latest).map((k) => [k, latest[k]])),
+              },
+              `Update “${title}”`,
+              id,
+              { event: after, draftKey: dKey, draft: stash, notice: 'event-update' }
+            )
+          );
+        }
+        // Crew ng umiiral na event: kasunod ng update, parehong target → tamang pagkakasunod.
+        if (crewRows) {
+          ops.push(
+            makeOp('setAssignments', { action: 'setAssignments', eventId: id, rows: crewRows }, `Crew for “${title}”`, id, {
+              doneText: ops.length ? '' : 'Crew saved',
+            })
+          );
+        }
+        setEvModal({ open: false, editing: null });
+        if (ops.length) enqueue(ops);
+        else toast('Already up to date.', 'info');
+        return;
+      }
+
+      /* ------------------------------------------------------ BAGONG RECORD -- */
+      if (!canMove(hand, 'new', statusKey)) {
+        toast(`A new request starts at “For evaluation” or goes to ${supervisorName()} for endorsement.`, 'err');
+        return;
+      }
+      const refs = formRefsIn(form.remarks || '');
+      // v7.5: huling bantay laban sa doble — hal. nailog na ng iba habang nakabukas ang form.
+      const dup = findDuplicate(events, {
+        id: '',
+        title: form.title,
+        client: form.client,
+        start: parseDate(form.eventDate),
+        end: parseDate(form.endDate),
+        refs,
+      });
+      if (dup?.hit.level === 'same') {
+        toast(`Not saved: this request is already in AV Nexus as ${isLocalId(dup.ev.id) ? 'a record that is still saving' : dup.ev.id}.`, 'err');
+        return;
+      }
 
       // Isinasara agad ang modal at lumalabas agad ang event. Ang pagsulat ay
       // nasa pila sa device — walang nawawala kahit walang internet.
-      const asApprover = !!id && canDecide(myRole);
-      const localId = id || `${LOCAL_PREFIX}${newOpId()}`;
-      const base = id ? events.find((e) => e.id === id) ?? null : null;
-      const optimistic: AVEvent =
-        asApprover && base
-          ? { ...base, approval: statusKey, approvalRaw: normalisedStatus, reason: form.reason ?? base.reason }
-          : eventFromForm(form, localId, base, myName);
-      const dKey = form._draftKey || draftKeyFor(id);
+      const localId = `${LOCAL_PREFIX}${newOpId()}`;
       let stash: string | null = null;
       try {
         stash = slimDraft(window.localStorage.getItem(dKey));
       } catch {
         /* private mode */
       }
-      // Ang pila na ang may hawak ng datos; kapag tinanggihan ng server, ibabalik ang draft.
       writeDraft(dKey, null);
-      const crew = roster && !canDecide(myRole) ? roster : undefined;
-      const title = form.title || base?.title || 'event';
+      const title = form.title || 'event';
       const sameKey = (e: AVEvent) =>
         normTitle(e.title) === normTitle(form.title) &&
         (e.eventDate ? dayKey(e.eventDate) : '') === (form.eventDate || '');
-      const ops: SyncOp[] = [
+      setEvModal({ open: false, editing: null });
+      enqueue([
         makeOp(
-          String(body.action),
-          body as Record<string, unknown>,
-          id ? `Update “${title}”` : `Create “${title}”`,
-          id || localId,
+          'addEvent',
+          { action: 'addEvent', payload: { ...payload, approvalStatus: normalisedStatus, actor } },
+          `Create “${title}”`,
+          localId,
           {
-            event: optimistic,
-            roster: id ? undefined : crew,
-            probe: id
-              ? undefined
-              : { kind: 'event', title: form.title, date: form.eventDate || '', known: rawEvents.filter(sameKey).map((e) => e.id) },
+            event: eventFromForm(form, localId, null, myName),
+            roster: roster?.length ? roster : undefined,
+            probe: {
+              kind: 'event',
+              title: form.title,
+              date: form.eventDate || '',
+              known: rawEvents.filter(sameKey).map((e) => e.id),
+              refs,
+            },
             draftKey: dKey,
             draft: stash,
-            notice: id ? 'event-update' : 'event-create',
+            notice: 'event-create',
           }
         ),
-      ];
-      // Crew ng umiiral na event: kasunod ng update, parehong target → tamang pagkakasunod.
-      if (id && crew) {
-        ops.push(makeOp('setAssignments', { action: 'setAssignments', eventId: id, rows: crew }, `Crew for “${title}”`, id));
-      }
-      setEvModal({ open: false, editing: null });
-      enqueue(ops);
+      ]);
+      if (refs.length) holdRefs(refs);
     },
-    [toast, actor, myRole, myName, events, rawEvents, enqueue]
+    [toast, actor, myRole, myName, evaluator, events, rawEvents, assignments, enqueue, holdRefs]
+  );
+
+  /**
+   * v7.5: ISANG DESISYON — endorse, approve, ibalik, tanggihan — mula sa My work, sa
+   * tracker o sa event form. Status lang (at dahilan) ang ipinapadala.
+   */
+  const decideEvent = useCallback(
+    (ev: AVEvent, to: ApprovalKey, o: { reason?: string; note?: string } = {}) => {
+      if (!PROD_CONFIGURED) {
+        toast('Set PROD_SCRIPT_URL in App.tsx first.', 'err');
+        return;
+      }
+      if (isLocalId(ev.id)) {
+        toast('Not in the sheet yet — try again once it has synced.', 'info');
+        return;
+      }
+      const hand = handOf(myRole, evaluator);
+      const now = events.find((e) => e.id === ev.id) ?? ev;
+      if (!canMove(hand, now.approval, to) || now.approval === to) {
+        toast(now.approval === to ? 'Already recorded.' : whyLocked(hand, now.approval, supervisorName()), 'info');
+        return;
+      }
+      const reason = (o.reason || '').trim();
+      const note = (o.note || '').trim();
+      const patch: Record<string, string> = { approvalStatus: SERVER_STATUS[to] };
+      if (reason) patch.reason = reason;
+      // Ang tala ng pagbabalik ay tinatanggap lang ng v7.5 na server (sa Action Log at sa email).
+      if (note && serverV.current >= SERVER_75) patch.note = note;
+      const today = new Date();
+      const after: AVEvent = { ...now, approval: to, approvalRaw: SERVER_STATUS[to], reason: reason || now.reason };
+      if (to === 'for-approval' && now.approval === 'for-endorsement') Object.assign(after, { endorsedBy: myName, dateEndorsed: today });
+      if (to === 'approved') Object.assign(after, { approvedBy: myName, dateApproved: today });
+      if (to === 'for-evaluation' || to === 'for-endorsement') {
+        Object.assign(after, { endorsedBy: '', dateEndorsed: null, approvedBy: '', dateApproved: null });
+      }
+      const move = movesFor(hand, now.approval, supervisorName()).find((m) => m.to === to);
+      enqueue([
+        makeOp(
+          'updateEvent',
+          { action: 'updateEvent', id: ev.id, patch, base: { approvalStatus: SERVER_STATUS[now.approval] } },
+          `${move?.label || APPROVAL_META[to].label}: “${ev.title || ev.id}”`,
+          ev.id,
+          { event: after, notice: 'event-update' }
+        ),
+      ]);
+      setEvModal({ open: false, editing: null });
+    },
+    [toast, enqueue, events, myRole, myName, evaluator]
+  );
+
+  /**
+   * v7.5: pagsusuri ng SRS II mula sa My work (phone): ang kaya, ang rekomendasyon, at
+   * ang pagpapadala kay Ma'am Lotus — isang save.
+   */
+  const evaluateEvent = useCallback(
+    (ev: AVEvent, o: { agreed: string[]; advice: string; reason: string; send: boolean }) => {
+      if (!PROD_CONFIGURED) {
+        toast('Set PROD_SCRIPT_URL in App.tsx first.', 'err');
+        return;
+      }
+      if (isLocalId(ev.id)) {
+        toast('Not in the sheet yet — try again once it has synced.', 'info');
+        return;
+      }
+      const now = events.find((e) => e.id === ev.id) ?? ev;
+      if (now.approval !== 'for-evaluation') {
+        toast(whyLocked(handOf(myRole, evaluator), now.approval, supervisorName()), 'info');
+        return;
+      }
+      const latest = fieldsOf(now);
+      const mine: Record<string, string> = {
+        agreedServices: o.agreed.join(', '),
+        approvalRemarks: o.advice.trim(),
+        reason: o.reason.trim(),
+        approvalStatus: o.send ? SERVER_STATUS['for-endorsement'] : latest.approvalStatus,
+      };
+      const keys = changedKeys(latest, mine);
+      if (!keys.length) {
+        toast('Nothing was changed, so nothing was saved.', 'info');
+        return;
+      }
+      const to: ApprovalKey = o.send ? 'for-endorsement' : 'for-evaluation';
+      enqueue([
+        makeOp(
+          'updateEvent',
+          {
+            action: 'updateEvent',
+            id: ev.id,
+            patch: Object.fromEntries(keys.map((k) => [k, mine[k]])),
+            base: Object.fromEntries(keys.map((k) => [k, latest[k]])),
+          },
+          `${o.send ? `Send to ${supervisorName()}` : 'Evaluation'}: “${ev.title || ev.id}”`,
+          ev.id,
+          {
+            event: {
+              ...now,
+              agreed: o.agreed,
+              approvalRemarks: mine.approvalRemarks,
+              reason: mine.reason,
+              approval: to,
+              approvalRaw: SERVER_STATUS[to],
+            },
+            notice: 'event-update',
+          }
+        ),
+      ]);
+    },
+    [toast, enqueue, events, myRole, evaluator]
   );
 
   const importEvents = useCallback(
@@ -15021,7 +17085,7 @@ function AppMain() {
       }
       setSubmitting(true);
       try {
-        const out = await authedPost({ action: 'importEvents', rows }, { retries: 2 });
+        const out = await callServer({ action: 'importEvents', rows }, { retries: 2 });
         const made = Number(out?.created || 0);
         const skipped = Number(out?.skipped || 0);
         toast(
@@ -15050,7 +17114,7 @@ function AppMain() {
         setTimeout(() => fetchProduction(), 1600);
       }
     },
-    [fetchProduction, toast, authedPost]
+    [fetchProduction, toast, callServer]
   );
 
   const notifyApprover = useCallback(
@@ -15065,7 +17129,7 @@ function AppMain() {
           return;
         }
         // Hindi inuulit nang kusa — baka madoble ang email.
-        const out = await authedPost({ action: 'notify', id }, { retries: 0 });
+        const out = await callServer({ action: 'notify', id }, { retries: 0 });
         toast(out?.to ? `Approval email sent to ${out.to}` : 'Approval email sent', 'ok');
       } catch (err) {
         // Ang server ay nagsasabi ng eksaktong dahilan. Huwag itong itapon.
@@ -15074,7 +17138,7 @@ function AppMain() {
         setLastError({ what: 'Send approval email', detail: msg });
       }
     },
-    [toast, authedPost]
+    [toast, callServer]
   );
 
   const stepEvent = useCallback(
@@ -15102,6 +17166,37 @@ function AppMain() {
     [toast, enqueue]
   );
 
+  /** v7.5: ilang field lang ng isang record, mula sa My work. Dumadaan sa parehong pila. */
+  const saveFields = useCallback(
+    (ev: AVEvent, changes: Record<string, string>, label: string, doneText: string) => {
+      if (!PROD_CONFIGURED) {
+        toast('Set PROD_SCRIPT_URL in App.tsx first.', 'err');
+        return;
+      }
+      if (isLocalId(ev.id)) {
+        toast('Not in the sheet yet — try again once it has synced.', 'info');
+        return;
+      }
+      const latest = fieldsOf(ev);
+      const keys = Object.keys(changes);
+      enqueue([
+        makeOp(
+          'updateEvent',
+          {
+            action: 'updateEvent',
+            id: ev.id,
+            patch: changes,
+            base: Object.fromEntries(keys.filter((k) => k in latest).map((k) => [k, latest[k]])),
+          },
+          `${label} on “${ev.title || ev.id}”`,
+          ev.id,
+          { event: withChanges(ev, eventFromForm({ ...latest, ...changes }, ev.id, ev, myName), keys), doneText }
+        ),
+      ]);
+    },
+    [toast, enqueue, myName]
+  );
+
   /** Matatag na callbacks para sa EventCardMemo — hindi nire-render ang lahat ng card. */
   const openEvent = useCallback(
     (ev: AVEvent) => {
@@ -15121,7 +17216,7 @@ function AppMain() {
 
   /** Import sa pamamagitan ng importEvents — ibinabalik ang resulta. */
   const importPast = useCallback(
-    async (rows: Record<string, string>[], label: string) => {
+    async (rows: Record<string, string>[], label: string, probe?: SyncProbe) => {
       if (!PROD_CONFIGURED) {
         toast('Set PROD_SCRIPT_URL in App.tsx first.', 'err');
         return null;
@@ -15131,7 +17226,22 @@ function AppMain() {
         return null;
       }
       try {
-        const out = await authedPost({ action: 'importEvents', rows }, { retries: 2 });
+        let out: any;
+        try {
+          out = await callServer({ action: 'importEvents', rows }, { retries: 2 });
+        } catch (err) {
+          // v7.5: naputol ang sagot, pero baka naisulat na. Silipin muna ang sheet bago
+          // sabihing pumalya — dati, "error" ang lumalabas kahit nandoon na ang record.
+          if (!(err instanceof NetError) || !err.ambiguous || !probe) throw err;
+          toast('The connection dropped. Checking the sheet before trying again…', 'info');
+          let found: string | null = null;
+          for (let i = 0; i < 4 && !found; i++) {
+            await new Promise((r) => setTimeout(r, 9000));
+            found = await probeExisting(probe).catch(() => null);
+          }
+          if (!found) throw err;
+          out = { created: 1, skipped: 0 };
+        }
         const created = Number(out?.created || 0);
         const skipped = Number(out?.skipped || 0);
         if (created) toast(`${label}${created > 1 ? ` (${created})` : ''}`, 'ok');
@@ -15160,7 +17270,18 @@ function AppMain() {
         return null;
       }
     },
-    [authedPost, toast, fetchProduction]
+    [callServer, toast, fetchProduction]
+  );
+  /** Para sa importPast: paano makikilala ang record na ito sa sheet. */
+  const probeFor = useCallback(
+    (ev: AVEvent): SyncProbe => ({
+      kind: 'event',
+      title: ev.title,
+      date: ev.eventDate ? dayKey(ev.eventDate) : '',
+      known: rawEvents.filter((e) => normTitle(e.title) === normTitle(ev.title)).map((e) => e.id),
+      refs: formRefsIn(ev.remarks),
+    }),
+    [rawEvents]
   );
 
   /**
@@ -15432,10 +17553,34 @@ function AppMain() {
         toast('Add the event date and at least one requested service first.', 'err');
         return;
       }
+      /**
+       * v7.5: PAREHONG RECORD ang tinatapos kapag v7.5 na ang server. Sa lumang server,
+       * hindi puwedeng gawing Approved ng AV team ang record, kaya gumagawa ng pangalawa
+       * at kinakansela ang una — iyon ang mga "[replaced]" na doble sa sheet.
+       */
+      if (serverV.current >= SERVER_75) {
+        const steps = stepsFor(streamOfServices(ev.requested), ev.requested);
+        const patch: Record<string, unknown> = { pastEvent: true };
+        const pipeline = { ...ev.pipeline };
+        PIPELINE_STEPS.forEach((st) => {
+          if (st.key === 'archiving' || st.key === 'csm') return;
+          const to: PipelineState = steps.some((x) => x.key === st.key) ? 'done' : 'na';
+          if (pipeline[st.key] === to) return;
+          pipeline[st.key] = to;
+          patch[stepField(st.key)] = PIPELINE_META[to].label;
+        });
+        enqueue([
+          makeOp('updateEvent', { action: 'updateEvent', id: ev.id, patch }, `Record “${ev.title || ev.id}” as completed`, ev.id, {
+            event: { ...ev, pipeline, approval: 'approved', approvalRaw: SERVER_STATUS.approved },
+            doneText: `Recorded as a completed past event: ${ev.title || ev.id}`,
+          }),
+        ]);
+        return;
+      }
       const marker = `Replaces triage record ${ev.id}`;
       // 1. Palayain ang pangalan — tinatanggihan ng import ang parehong pamagat.
       try {
-        await authedPost({ action: 'updateEvent', id: ev.id, patch: { title: `${ev.title} [replaced]` } });
+        await callServer({ action: 'updateEvent', id: ev.id, patch: { title: `${ev.title} [replaced]` } });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Could not prepare the old record.';
         toast(msg, 'err');
@@ -15450,7 +17595,7 @@ function AppMain() {
       if (!res || res.created < 1) {
         // Hindi pumasok: ibalik ang pamagat. Walang nagbago sa record.
         try {
-          await authedPost({ action: 'updateEvent', id: ev.id, patch: { title: ev.title } });
+          await callServer({ action: 'updateEvent', id: ev.id, patch: { title: ev.title } });
         } catch {
           toast(`Rename "${ev.title} [replaced]" back to "${ev.title}" in the sheet.`, 'err');
         }
@@ -15469,7 +17614,7 @@ function AppMain() {
       });
       setHiddenIds((h) => (h.includes(ev.id) ? h : [...h, ev.id]));
       try {
-        await authedPost({
+        await callServer({
           action: 'updateEvent',
           id: ev.id,
           patch: {
@@ -15486,7 +17631,7 @@ function AppMain() {
       }
       setTimeout(() => fetchProduction(), 1600);
     },
-    [importPast, authedPost, toast, fetchProduction, addPending]
+    [importPast, callServer, toast, fetchProduction, addPending, enqueue]
   );
 
   /** Mabilisang pag-log ng sagot sa form: done, approved, declined o cancelled. */
@@ -15497,7 +17642,7 @@ function AppMain() {
    */
   const logIntakeAs = useCallback(
     async (q: IntakeRequest, mode: IntakeMode, refs: string[] = []) => {
-      if (mode === 'triage') return;
+      if (!isPastMode(mode)) return;
       const all = Array.from(new Set([q.ref, ...refs]));
       const status = PAST_STATUS[mode];
       /**
@@ -15517,7 +17662,7 @@ function AppMain() {
       setBusyRefs((b) => [...b, ...all]);
       const ev = intakePrefill(q, mode);
       ev.remarks = withFormRefs(ev.remarks, all);
-      const res = await importPast([importRowFromEvent(ev, status, reason, '')], PAST_LABEL[mode].replace('Save', 'Logged'));
+      const res = await importPast([importRowFromEvent(ev, status, reason, '')], PAST_LABEL[mode].replace('Save', 'Logged'), probeFor(ev));
       if (res && res.created > 0) {
         addPending({
           marker: q.ref,
@@ -15537,7 +17682,7 @@ function AppMain() {
         res && res.created > 0 ? 120000 : 0
       );
     },
-    [importPast, addPending, holdRefs, toast]
+    [importPast, addPending, holdRefs, toast, probeFor]
   );
 
   /** Ang "Review first" ng sagot sa form na hindi para sa triage — mula sa modal. */
@@ -15545,13 +17690,14 @@ function AppMain() {
     async (
       form: Record<string, string>,
       crew: { personnel: string; roles: string[]; status: string }[],
-      intent: IntakeMode
+      intent: 'done' | 'declined' | 'cancelled'
     ) => {
       const ref = String(form._ref || '').trim();
       const marker = ref || `AVN-${Date.now().toString(36).toUpperCase()}`;
       const ev = eventFromForm(form, marker, null, myName);
-      if (!hasRef(ev.remarks, marker)) {
-        ev.remarks = [ev.remarks, `Online request form ${marker}`].filter(Boolean).join(' · ');
+      // v7.5: ang walang pinanggalingang form (mano-manong nailog) ay hindi minamarkahang galing sa form.
+      if (ref && !hasRef(ev.remarks, ref)) {
+        ev.remarks = [ev.remarks, `Online request form ${ref}`].filter(Boolean).join(' · ');
       }
       const status = PAST_STATUS[intent];
       // v7.4: walang pamalit na "dahilan". Ang tinanggihan o kinansela ay kailangan ng tunay na dahilan.
@@ -15563,7 +17709,7 @@ function AppMain() {
       const letter = letterOf(form.requestLetter);
       setEvModal({ open: false, editing: null });
       if (ref) setBusyRefs((b) => [...b, ref]);
-      const res = await importPast([importRowFromEvent(ev, status, reason, '')], PAST_LABEL[intent].replace('Save', 'Logged'));
+      const res = await importPast([importRowFromEvent(ev, status, reason, '')], PAST_LABEL[intent].replace('Save', 'Logged'), probeFor(ev));
       if (res && res.created > 0) {
         if (form._draftKey) writeDraft(form._draftKey, null);
         holdRefs([ref, ...formRefsIn(String(form.remarks || ''))].filter(Boolean));
@@ -15585,15 +17731,12 @@ function AppMain() {
         );
       }
     },
-    [importPast, addPending, myName, holdRefs, toast]
+    [importPast, addPending, myName, holdRefs, toast, probeFor]
   );
 
   /* -------------------------------------------- v6: duplicates and links -- */
   const crewCount = useCallback((id: string) => activeCrew(crewByEvent, id).length, [crewByEvent]);
-  const findDup = useCallback(
-    (title: string, date: string) => likelyDuplicate(events, title, parseDate(date)),
-    [events]
-  );
+  const findDup = useCallback((rec: Rec) => findDuplicate(events, rec), [events]);
 
   const openIntake = useCallback((q: IntakeRequest, refs: string[]) => {
     const mode = intakeAction(q).mode;
@@ -15973,6 +18116,34 @@ function AppMain() {
     return { counts: base, total: coverages.length, thisMonth };
   }, [coverages]);
 
+  /**
+   * v7.5: ANG TAON NG ULAT. Habang wala pang natatapos sa bagong taon, ang nakaraan ang
+   * bubungad; at laging mapipili ang mga taong tapos na. Dati, pagsapit ng Enero 1 ay naglaho ang
+   * buong 2026 sa Compliance, sa oras mismo na ginagawa ang year-end report.
+   */
+  const reportDates = useMemo(
+    () => [
+      ...events.map((e) => e.dateRequested || e.eventDate),
+      ...requests.map((r) => r.dateRequested || r.eventDate),
+      ...csmRows.map((c) => c.submitted || c.date),
+    ],
+    [events, requests, csmRows]
+  );
+  const cYears = useMemo(() => {
+    const now = new Date();
+    return yearsWith(reportDates, now).filter((y) => y <= now.getFullYear());
+  }, [reportDates]);
+  const cYear = useMemo(
+    () =>
+      cYearPick ??
+      startYear(
+        events.filter((e) => isAuthorised(e) && isDelivered(e)).map((e) => e.dateRequested || e.eventDate),
+        new Date()
+      ),
+    [cYearPick, events]
+  );
+  const pRange = useMemo(() => periodRange(cPeriod, new Date(cYear, 0, 1)), [cPeriod, cYear]);
+
   /** CREW TASKS — ang production board at ang mga profile, galing sa events. */
   const tasks = useMemo(() => buildTasks(events, assignments), [events, assignments]);
 
@@ -15987,7 +18158,6 @@ function AppMain() {
         const state: TallyState = onSite.length ? 'live' : working.length ? 'progress' : 'off';
         return {
           name: m.name,
-          image: m.image,
           rank: shortRank(OFFICIAL[m.name]?.designation || ''),
           state,
           onSite,
@@ -16042,7 +18212,9 @@ function AppMain() {
         date: ev.eventDate,
         end: ev.endDate,
         remarks: ev.remarks,
-        delivered: isDelivered(ev),
+        // v7.5: kapareho ng Compliance — naihatid AT aprubado. Dati, binibilang dito ang
+        // naihatid na hindi pa tapos ang approval, kaya magkaiba ang dalawang pahina.
+        delivered: isAuthorised(ev) && isDelivered(ev),
         services: deliveredServicesOf(ev),
         approval: ev.approval,
         scriptDone: ev.pipeline.script === 'done' && needsScriptStep(ev.requested),
@@ -16072,7 +18244,7 @@ function AppMain() {
             !outputs.some(
               (o) =>
                 titlesMatch(o.event || o.title, t.ev.title, true) &&
-                (o.personnel || '').toLowerCase().includes(t.person.toLowerCase())
+                isIn(o.personnel, t.person)
             )
         )
         .map(taskAsOutput),
@@ -16101,9 +18273,7 @@ function AppMain() {
     () =>
       TEAM.map((m) => {
         const n = m.name.toLowerCase();
-        const cov = coverages.filter((c) =>
-          (c.personnel || '').toLowerCase().includes(n)
-        ).length;
+        const cov = coverages.filter((c) => isIn(c.personnel, m.name)).length;
         // Ang mga event na hinawakan niya (crew roster), hindi na ang lumang Production Log.
         const out = tasks.filter((t) => t.person.toLowerCase() === n).length;
         return { name: m.name, cov, out, count: cov + out };
@@ -16125,7 +18295,10 @@ function AppMain() {
       const ev = byId.get(a.eventId);
       return !!ev && APPROVAL_META[ev.approval].live;
     };
-    return TEAM.map((m) => {
+    // v7.5: ang mga nasa team SA PANAHONG ITO. Ang ulat ng 2026 ay hindi nadadagdagan ng
+    // mga bagong tao, at nananatili rito ang umalis na may trabaho noon.
+    return teamDuring(PEOPLE, pRange.from, pRange.to).map(({ key: name }) => {
+      const m = { name };
       const mine = assignments.filter(
         (a) => a.personnel.toLowerCase() === m.name.toLowerCase() && counted(a)
       );
@@ -16188,7 +18361,7 @@ function AppMain() {
     () =>
       prodPerson === 'ALL'
         ? outputs
-        : outputs.filter((o) => (o.personnel || '').toLowerCase().includes(prodPerson.toLowerCase())),
+        : outputs.filter((o) => isIn(o.personnel, prodPerson)),
     [outputs, prodPerson]
   );
 
@@ -16374,6 +18547,137 @@ function AppMain() {
   // Bago at wala pang aksyon: wala pang Status sa form sheet at wala pa sa Nexus.
   const intakeNew = useMemo(() => intakeOpen.filter((q) => !q.sheetStatus.trim()).length, [intakeOpen]);
 
+  /* ------------------------------------------------ My work and tracker -- */
+  const trackNames = useMemo<TrackNames>(
+    () => ({ srs: supervisorName(), dc: 'the Division Chief', team: evaluatorLabel() }),
+    [cfg.version]
+  );
+  /** Lahat ng request: ang nasa form pa lang, at ang may record na. */
+  const trackRows = useMemo<TrackRow[]>(() => {
+    const today = new Date();
+    const forms = intakeGroups
+      .filter((g) => !g.match && intakeAction(g.lead).mode !== 'cancelled')
+      // Ang lumang sagot sa form na tapos na ang event ay nasa inbox ng SRS II; hindi na ito "bukas".
+      .filter((g) => !hasEnded(g.lead.end || g.lead.start, today))
+      .map((g) => trackForm(g.lead, today, workingDaysBetween, trackNames));
+    return sortTrack([
+      ...forms,
+      ...events.map((ev) =>
+        trackRow(
+          trackInput(ev, activeCrew(crewByEvent, ev.id).map((a) => a.personnel)),
+          today,
+          workingDaysBetween,
+          trackNames
+        )
+      ),
+    ]);
+  }, [events, intakeGroups, crewByEvent, trackNames]);
+  const waitOf = useCallback((id: string) => trackRows.find((r) => r.id === id) ?? null, [trackRows]);
+  const toDecide = useMemo(
+    () =>
+      myRole === 'srs'
+        ? approvalQueue.filter((e) => e.approval === 'for-endorsement')
+        : myRole === 'dc'
+        ? approvalQueue.filter((e) => e.approval === 'for-approval')
+        : [],
+    [approvalQueue, myRole]
+  );
+  /** Ang mga event na nasa akin pa, pinakamalapit na petsa muna. */
+  const myEvents = useMemo(
+    () =>
+      rosterName
+        ? tasks
+            .filter((t) => t.person === rosterName && (t.stage === 'assigned' || t.stage === 'progress'))
+            .sort((a, b) => (a.ev.eventDate?.getTime() ?? Infinity) - (b.ev.eventDate?.getTime() ?? Infinity))
+        : [],
+    [tasks, rosterName]
+  );
+  /** Ilan ang naghihintay sa aksiyon ko — ang badge ng My work. */
+  const workCount = toDecide.length + (evaluator ? intakeGroups.length + triageQueue.length : 0);
+  /* ---------------------------------------------------------------- Team -- */
+  const [teamInfo, setTeamInfo] = useState<TeamInfo | null>(null);
+  const [teamError, setTeamError] = useState('');
+  const [teamEdit, setTeamEdit] = useState<{ person: TeamRow | null } | null>(null);
+  const teamReady = myRole === 'admin' && serverVersion >= SERVER_75;
+  const loadTeam = useCallback(async () => {
+    try {
+      const out = await callServer({ action: 'people' }, { retries: 1 });
+      setTeamInfo(teamInfoOf(out));
+      setTeamError('');
+      cfg.adopt(out);
+    } catch (err) {
+      setTeamError(`The team list could not be loaded. ${netMessage(err)}`);
+    }
+  }, [callServer, cfg.adopt]);
+  useEffect(() => {
+    if (view === 'team' && teamReady) loadTeam();
+  }, [view, teamReady, loadTeam]);
+  /** Ibinabalik ang mensahe ng mali, o '' kapag naisulat na. */
+  const savePerson = useCallback(
+    async (payload: PersonSave): Promise<string> => {
+      if (!isOnline()) return 'You are offline. Changing the team needs a connection.';
+      try {
+        const out = await callServer({ action: 'savePerson', payload }, { retries: 1 });
+        setTeamInfo(teamInfoOf(out));
+        cfg.adopt(out);
+        toast(
+          payload.mode === 'remove'
+            ? `${payload.key} is no longer on the team`
+            : payload.mode === 'back'
+            ? `${payload.key} is back on the team`
+            : payload.mode === 'add'
+            ? `${payload.key} is on the team`
+            : `${payload.key}: changes saved`,
+          'ok'
+        );
+        return '';
+      } catch (err) {
+        return netMessage(err);
+      }
+    },
+    [callServer, cfg.adopt, toast]
+  );
+
+  /** v7.5: ang crew ng event ay makakapag-update ng trabaho nito kahit iba ang gumawa ng record. */
+  const canWorkEv = useCallback(
+    (ev: AVEvent) =>
+      canEditEv(ev) ||
+      (myRole === 'staff' &&
+        serverVersion >= SERVER_75 &&
+        isAuthorised(ev) &&
+        !!rosterName &&
+        activeCrew(crewByEvent, ev.id).some((a) => a.personnel === rosterName)),
+    [canEditEv, myRole, serverVersion, rosterName, crewByEvent]
+  );
+
+  /** Isang linya sa itaas ng My work: ano ang naghihintay sa akin. */
+  const workLine = workCount || myEvents.length
+    ? [
+        workCount ? `${workCount} request${workCount === 1 ? ' needs' : 's need'} you` : '',
+        myEvents.length ? `${myEvents.length} event${myEvents.length === 1 ? '' : 's'} assigned to you` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : 'Nothing is waiting for you';
+  /** Sino sa team ang may ibang event sa mga petsa nito. */
+  const bookedOn = useCallback(
+    (ev: AVEvent) => {
+      if (!ev.eventDate) return [];
+      const a0 = dayKey(ev.eventDate);
+      const a1 = dayKey(ev.endDate || ev.eventDate);
+      const out: { name: string; on: string }[] = [];
+      events.forEach((o) => {
+        if (o.id === ev.id || !o.eventDate || !APPROVAL_META[o.approval].live) return;
+        if (dayKey(o.eventDate) > a1 || dayKey(o.endDate || o.eventDate) < a0) return;
+        activeCrew(crewByEvent, o.id).forEach((c) => {
+          if (!out.some((x) => x.name === c.personnel)) out.push({ name: c.personnel, on: o.title || o.id });
+        });
+      });
+      return out;
+    },
+    [events, crewByEvent]
+  );
+
   /** Ang eksaktong saklaw ng petsa ng ipinapakitang datos. */
   const pLabel = useMemo(() => {
     const now = new Date();
@@ -16475,13 +18779,16 @@ function AppMain() {
   const years = useMemo(() => {
     const set = new Set<string>();
     coverages.forEach((c) => c.dateObj && set.add(String(c.dateObj.getFullYear())));
+    // v7.5: pati ang mga taon ng events — hindi lahat ay nasa DMC sheet na.
+    const now = new Date();
+    events.forEach((e) => e.eventDate && e.eventDate.getTime() <= now.getTime() && set.add(String(e.eventDate.getFullYear())));
     return Array.from(set).sort().reverse();
-  }, [coverages]);
+  }, [coverages, events]);
 
   const filteredRecords = useMemo(() => {
     const q = queryD.trim().toLowerCase();
     return coverages.filter((c) => {
-      if (filterPerson !== 'ALL' && !(c.personnel || '').toLowerCase().includes(filterPerson.toLowerCase()))
+      if (filterPerson !== 'ALL' && !isIn(c.personnel, filterPerson))
         return false;
       if (filterStatus !== 'ALL' && classifyStatus(c.status) !== filterStatus) return false;
       if (q && !`${c.details} ${c.personnel} ${c.status}`.toLowerCase().includes(q)) return false;
@@ -16515,7 +18822,7 @@ function AppMain() {
       });
     } else {
       base = coverages.filter((c) =>
-        (c.personnel || '').toLowerCase().includes(selectedIPCRPersonnel.toLowerCase())
+        isIn(c.personnel, selectedIPCRPersonnel)
       );
     }
     if (ipcrYear !== 'ALL')
@@ -16535,7 +18842,7 @@ function AppMain() {
       );
     } else {
       base = [...outputs, ...crewOutputs].filter((o) =>
-        (o.personnel || '').toLowerCase().includes(selectedIPCRPersonnel.toLowerCase())
+        isIn(o.personnel, selectedIPCRPersonnel)
       );
     }
     if (ipcrYear !== 'ALL') {
@@ -16571,7 +18878,7 @@ function AppMain() {
       base = requests.filter((r) => r.status === 'completed');
     } else {
       base = requests.filter((r) =>
-        (r.personnel || '').toLowerCase().includes(selectedIPCRPersonnel.toLowerCase())
+        isIn(r.personnel, selectedIPCRPersonnel)
       );
     }
     if (ipcrYear !== 'ALL') {
@@ -16587,25 +18894,33 @@ function AppMain() {
     });
   }, [requests, selectedIPCRPersonnel, ipcrYear, cfg.version]);
 
-  /** Ang mga papel na hinawakan ng piniling tao — Part D ng IPCR. */
+  /**
+   * Ang mga papel na hinawakan ng piniling tao — Part D ng IPCR.
+   *
+   * v7.5: ang petsa ay ang petsa ng EVENT. Dati, ang "Date Assigned" — na napapalitan ng
+   * petsa ng huling pag-save — kaya ang trabaho noong Marso ay lumalabas na Disyembre, at
+   * ang trabaho ng 2026 ay puwedeng mapunta sa 2027. Hindi na rin kasama ang tinanggal sa
+   * crew, ang tinanggihan o kinanselang event, at ang hindi pa nagaganap.
+   */
   const ipcrRoles = useMemo(() => {
     if (selectedIPCRPersonnel === SUPERVISOR_KEY) return [];
-    const mine = assignments.filter(
-      (a) => a.personnel.toLowerCase() === selectedIPCRPersonnel.toLowerCase()
-    );
-    const filtered =
-      ipcrYear === 'ALL'
-        ? mine
-        : mine.filter((a) => {
-            const d = a.dateCompleted || a.dateAssigned;
-            return d && String(d.getFullYear()) === ipcrYear;
-          });
-    return [...filtered].sort((a, b) => {
-      const at = (a.dateCompleted || a.dateAssigned)?.getTime() ?? 0;
-      const bt = (b.dateCompleted || b.dateAssigned)?.getTime() ?? 0;
-      return at - bt;
-    });
-  }, [assignments, selectedIPCRPersonnel, ipcrYear, cfg.version]);
+    const byId = new Map(events.map((e) => [e.id, e] as [string, AVEvent]));
+    const today = dayKey(new Date());
+    return assignments
+      .filter(
+        (a) =>
+          a.personnel.toLowerCase() === selectedIPCRPersonnel.toLowerCase() &&
+          a.status !== 'Dropped' &&
+          a.status !== 'Reassigned'
+      )
+      .map((a) => {
+        const ev = byId.get(a.eventId);
+        return { ...a, live: !ev || APPROVAL_META[ev.approval].live, on: ev?.eventDate || a.dateCompleted || a.dateAssigned };
+      })
+      .filter((a) => a.live && (!a.on || dayKey(a.on) <= today))
+      .filter((a) => ipcrYear === 'ALL' || (!!a.on && String(a.on.getFullYear()) === ipcrYear))
+      .sort((a, b) => (a.on?.getTime() ?? 0) - (b.on?.getTime() ?? 0));
+  }, [assignments, events, selectedIPCRPersonnel, ipcrYear, cfg.version]);
 
   const ipcrRoleTally = useMemo(() => {
     const m = new Map<string, number>();
@@ -16739,7 +19054,7 @@ function AppMain() {
         run: () => window.open(DMC_MONITORING_LINK, '_blank'),
       }
     );
-    Object.keys(OFFICIAL).forEach((n) =>
+    Object.keys(OFFICIAL).filter((n) => !OFFICIAL[n].former).forEach((n) =>
       list.push({
         id: `ipcr-${n}`,
         label: `Build IPCR report — ${OFFICIAL[n].fullName}`,
@@ -16843,7 +19158,7 @@ function AppMain() {
         },
       })
     );
-    VIEWS.forEach((v) =>
+    VIEWS.filter((v) => v.key !== 'team' || myRole === 'admin').forEach((v) =>
       list.push({
         id: `view-${v.key}`,
         label: `Go to ${v.label}`,
@@ -16904,7 +19219,7 @@ function AppMain() {
       })
     );
     return list;
-  }, [coverages, outputs, requests, events, exportCSV, fetchTasks, fetchProduction, printSheet, cfg.version]);
+  }, [coverages, outputs, requests, events, exportCSV, fetchTasks, fetchProduction, printSheet, cfg.version, myRole]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -16975,9 +19290,14 @@ function AppMain() {
   }, [myRole, evaluator]);
   const landed = useRef(false);
   useEffect(() => {
-    if (landed.current || !navKeys) return;
+    if (landed.current || myRole === 'none') return;
+    // v7.5: sa phone, ang My work ang unang bumubukas. Ang ?view=tracker sa link ang mas nauuna.
+    const asked = new URLSearchParams(window.location.search).get('view') as ViewKey | null;
+    const wanted = asked && VIEWS.some((v) => v.key === asked) && (!navKeys || navKeys.includes(asked)) ? asked : null;
+    const phone = window.matchMedia?.('(max-width: 767px)').matches;
+    if (!wanted && !phone && !navKeys) return;
     landed.current = true;
-    setView(myRole === 'staff' && !evaluator ? 'production' : 'events');
+    setView(wanted || (phone ? 'work' : myRole === 'staff' && !evaluator ? 'production' : 'events'));
   }, [navKeys, myRole, evaluator]);
 
   /* --------------------------------------------------------------- VIEW -- */
@@ -17033,9 +19353,12 @@ function AppMain() {
                 const v = VIEWS.find((x) => x.key === it.key);
                 if (!v) return null;
                 if (navKeys && !navKeys.includes(v.key)) return null;
+                if (v.key === 'team' && myRole !== 'admin') return null;
                 const active = view === v.key;
                 const badge =
-                  v.key === 'events' ? events.length
+                  v.key === 'work' ? workCount
+                  : v.key === 'tracker' ? trackRows.filter((r) => r.holder !== 'none').length
+                  : v.key === 'events' ? events.length
                   : v.key === 'requests' ? requests.length
                   : v.key === 'production' ? activeTaskEvents
                   : 0;
@@ -17191,11 +19514,7 @@ function AppMain() {
 
               {AUTH_ENABLED && (user || session) ? (
                 <div className="av-user">
-                  {user?.picture ? (
-                    <img src={user.picture} alt="" className="av-avatar" referrerPolicy="no-referrer" />
-                  ) : (
-                    <span className="av-avatar">{(myName || '?').slice(0, 1)}</span>
-                  )}
+                  <span className="av-avatar">{monogram(callName(myName).replace(/^ma'am /i, ''), [])}</span>
                   <div className="hidden min-w-0 xl:block">
                     <p className="n">{myName}</p>
                     <p className="r">{ROLE_LABEL[myRole] || myRole}</p>
@@ -17219,7 +19538,7 @@ function AppMain() {
                   style={{ color: actor ? undefined : '#B42318' }}
                 >
                   <option value="">Working as…</option>
-                  {Object.keys(OFFICIAL).map((n) => (
+                  {Object.keys(OFFICIAL).filter((n) => !OFFICIAL[n].former).map((n) => (
                     <option key={n} value={n}>{n}</option>
                   ))}
                 </select>
@@ -17235,29 +19554,27 @@ function AppMain() {
         <section
           className={`av-band av-hero no-print ${
             view === 'portfolio' || view === 'gatepass' ? 'slim' : ''
-          } ${SLATE_VIEWS.includes(view) ? 'is-slate' : ''}`}
+          } ${SLATE_VIEWS.includes(view) ? 'is-slate' : ''} ${view === 'work' || view === 'tracker' || view === 'team' ? 'is-work' : ''}`}
         >
-          {view !== 'portfolio' && view !== 'gatepass' && !SLATE_VIEWS.includes(view) && (
-            <StageLineup stateOf={tallyOf} />
-          )}
+          {view !== 'portfolio' && view !== 'gatepass' && !SLATE_VIEWS.includes(view) && <StageCover />}
           <div className="av-stage-scrim" aria-hidden="true" />
-          {SLATE_VIEWS.includes(view) && <StageCrew stateOf={tallyOf} />}
+          {view !== 'portfolio' && view !== 'gatepass' && <StageCrew stateOf={tallyOf} />}
           <div key={view} className="av-stage-copy mx-auto flex max-w-[1400px] flex-wrap items-end justify-between gap-x-6 gap-y-4">
             <div className="min-w-0">
               <StageHud live={tally.filter((t) => t.state === 'live').length} />
-              {SLATE_VIEWS.includes(view) ? (
+              {SLATE_VIEWS.includes(view) && view !== 'work' ? (
                 <p className="av-hero-k">{SLATE_EYEBROW[view] || ''}</p>
               ) : (
               <p className="av-hero-k">
                 {greetingFor(new Date())}
-                {myName ? `, ${String(myName).split(' ')[0]}` : ''}
+                {myName ? `, ${callName(myName)}` : ''}
                 <span className="ml-2 opacity-75">
                   {new Date().toLocaleDateString('en-PH', { weekday: 'long', month: 'long', day: 'numeric' })}
                 </span>
               </p>
               )}
               <h1 className="av-hero-h">{VIEWS.find((v) => v.key === view)?.label}</h1>
-              <p className="av-hero-p">{VIEWS.find((v) => v.key === view)?.hint}</p>
+              <p className="av-hero-p">{view === 'work' ? workLine : VIEWS.find((v) => v.key === view)?.hint}</p>
               {lastUpdated && (
                 <p className="mt-3 text-[13px] text-white/80">
                   Data as of{' '}
@@ -17386,7 +19703,7 @@ function AppMain() {
             />
             {/* Ang isang sirang view ay hindi na nagpapaputi ng buong dashboard. */}
             <ErrorBoundary name={VIEWS.find((v) => v.key === view)?.label || 'This view'} resetKey={view}>
-            {healthChecked && health && health.problems.length > 0 && (
+            {healthChecked && health && health.problems.length > 0 && (myRole === 'admin' || !AUTH_ENABLED) && (
               <div className="rounded-[12px] border border-amber-200 bg-amber-50 px-4 py-3 text-[12px] leading-relaxed text-amber-800">
                 <div className="mb-2 flex items-center justify-between gap-3">
                   <p className="font-medium">
@@ -17463,6 +19780,179 @@ function AppMain() {
                 )}
                 <ConnectionPanel probes={probes} busy={probing} onRetry={runProbes} />
               </div>
+            )}
+
+            {/* ========================================= MY WORK (v7.5) ==== */}
+            {view === 'work' && (
+              <div className="av-work">
+                <WorkSection
+                  title={myRole === 'dc' ? 'To approve' : 'To endorse'}
+                  count={toDecide.length}
+                  note={
+                    myRole === 'dc'
+                      ? `Endorsed by ${supervisorName()} and ready for your decision.`
+                      : 'The AV team has evaluated these. Once you endorse one, it goes to the Division Chief.'
+                  }
+                >
+                  <ul className="av-wk-list">
+                    {toDecide.map((ev) => (
+                      <DecisionCard
+                        key={ev.id}
+                        ev={ev}
+                        role={myRole}
+                        evaluator={evaluator}
+                        canNote={serverVersion >= SERVER_75}
+                        wait={waitOf(ev.id)}
+                        sameDay={conflictsFor(ev)}
+                        sync={syncByEvent.get(ev.id) || ''}
+                        onDecide={decideEvent}
+                        onOpen={openEv}
+                      />
+                    ))}
+                  </ul>
+                </WorkSection>
+
+                {evaluator && formsState === 'ok' && (
+                  <WorkSection
+                    title="New from the online form"
+                    count={intakeGroups.length}
+                    note={`Log each one once. What has not happened yet goes to ${supervisorName()} before the Division Chief.`}
+                  >
+                    <IntakeInbox
+                      groups={intakeGroups}
+                      canAct
+                      canLink={canEditEv}
+                      canReopen={myRole === 'admin'}
+                      onLog={openIntake}
+                      onQuick={logIntakeAs}
+                      onLink={linkIntake}
+                      onHide={hideForms}
+                      onOpen={openEv}
+                    />
+                  </WorkSection>
+                )}
+
+                {evaluator && (
+                  <WorkSection title="To evaluate" count={triageQueue.length}>
+                    <ul className="av-wk-list">
+                      {triageQueue.map((ev) => (
+                        <EvaluateCard
+                          key={ev.id}
+                          ev={ev}
+                          wait={waitOf(ev.id)}
+                          sameDay={conflictsFor(ev)}
+                          booked={bookedOn(ev)}
+                          sync={syncByEvent.get(ev.id) || ''}
+                          onSave={evaluateEvent}
+                          onPast={recordPast}
+                          onOpen={openEv}
+                        />
+                      ))}
+                    </ul>
+                  </WorkSection>
+                )}
+
+                <WorkSection title="Your events" count={myEvents.length} note="Nearest date first. It saves even with no signal and syncs later.">
+                  <ul className="av-wk-list">
+                    {myEvents.map((t) => (
+                      <FieldCard
+                        key={t.key}
+                        ev={t.ev}
+                        roles={t.roles}
+                        canEdit={canWorkEv(t.ev)}
+                        sync={syncByEvent.get(t.ev.id) || ''}
+                        onStep={stepFromCard}
+                        onDelivered={(ev, day) =>
+                          saveFields(
+                            ev,
+                            { [stepField('delivery')]: PIPELINE_META.done.label, dateDelivered: day },
+                            'Client delivery',
+                            `Delivered: ${ev.title || ev.id}`
+                          )
+                        }
+                        onLink={(ev, link) => saveFields(ev, { link }, 'Output link', 'Output link saved')}
+                        onOpen={openEv}
+                      />
+                    ))}
+                  </ul>
+                </WorkSection>
+
+                <button type="button" className="av-wk-go" onClick={() => setView('tracker')}>
+                  <Icon name="track" size={18} />
+                  <span>
+                    <b>Track a request</b>
+                    <span>
+                      {trackRows.filter((r) => r.holder !== 'none').length} open now. See who has each one.
+                    </span>
+                  </span>
+                </button>
+
+                <Rundown
+                  rows={rundown}
+                  today={new Date()}
+                  stateOf={tallyOf}
+                  onOpen={openEv}
+                  onCalendar={
+                    !navKeys || navKeys.includes('compliance')
+                      ? () => {
+                          setView('compliance');
+                          setTimeout(() => calRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 120);
+                        }
+                      : undefined
+                  }
+                />
+              </div>
+            )}
+
+            {/* ========================================= TRACKER (v7.5) ==== */}
+            {view === 'tracker' && (
+              <TrackerView
+                rows={trackRows}
+                names={trackNames}
+                showSkipped={evaluator || myRole === 'srs' || myRole === 'dc'}
+                renderActions={(row) => {
+                  if (row.formOnly) {
+                    const g = evaluator ? intakeGroups.find((x) => x.lead.ref === row.id) : null;
+                    return g ? (
+                      <button type="button" className="av-btn" onClick={() => openIntake(g.lead, g.refs)}>
+                        {intakeAction(g.lead).label}
+                      </button>
+                    ) : null;
+                  }
+                  const ev = events.find((e) => e.id === row.id);
+                  if (!ev) return null;
+                  const mine = toDecide.some((e) => e.id === ev.id);
+                  return (
+                    <div className="av-tk-act">
+                      {mine && (
+                        <DecisionBar
+                          ev={ev}
+                          role={myRole}
+                          evaluator={evaluator}
+                          canNote={serverVersion >= SERVER_75}
+                          onDecide={(to, o) => decideEvent(ev, to, o)}
+                        />
+                      )}
+                      <button type="button" className="av-btn-ghost" onClick={() => openEv(ev)}>
+                        Open the full record
+                      </button>
+                    </div>
+                  );
+                }}
+              />
+            )}
+
+            {/* ============================================ TEAM (v7.5) ==== */}
+            {view === 'team' && myRole === 'admin' && (
+              <TeamView
+                info={teamInfo}
+                error={teamError}
+                ready={teamReady}
+                me={rosterName}
+                onRetry={loadTeam}
+                onOpen={(person) => setTeamEdit({ person })}
+                onSave={savePerson}
+              />
             )}
 
             {view === 'pulse' && (
@@ -17619,7 +20109,7 @@ function AppMain() {
             {/* --------------------------------------- AV TEAM STATUS --- */}
             <section>
               <SectionHead title="AV team status" hint="Select a card to view the full deployment history." />
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
+              <div className={`grid grid-cols-1 gap-4 md:grid-cols-2 ${TEAM.length > 4 && TEAM.length < 7 ? 'lg:grid-cols-3' : 'lg:grid-cols-4'}`}>
                 {TEAM.map((member) => {
                   const act = latestActivityFor(member.name, coverages, [...outputs, ...crewOutputs]);
                   const w = workload.find((x) => x.name === member.name);
@@ -17630,13 +20120,7 @@ function AppMain() {
                       className="av-card group relative cursor-pointer overflow-hidden p-5 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-[#CBD8E8]"
                     >
                       <div className="mb-4 flex items-center gap-4">
-                        <div className="h-14 w-14 shrink-0 overflow-hidden rounded-full border-2 border-slate-200 transition-colors duration-300 group-hover:border-blue-500">
-                          <Avatar
-                            name={member.name}
-                            image={member.image}
-                            className="h-full w-full transform object-cover transition-transform duration-500 group-hover:scale-110"
-                          />
-                        </div>
+                        <Avatar name={member.name} className="h-12 w-12 text-lg" />
                         <div className="flex flex-1 items-center justify-between">
                           <div>
                             <h3 className="text-lg font-semibold tracking-tight text-slate-900">
@@ -17710,7 +20194,7 @@ function AppMain() {
                     tasks={tasks}
                     events={events}
                     person={prodPerson}
-                    canEditEv={canEditEv}
+                    canEditEv={canWorkEv}
                     dmcMatch={dmcMatch}
                     onOpen={openEv}
                     onDeliver={(ev) => markDone(ev)}
@@ -17945,17 +20429,13 @@ function AppMain() {
                 {(() => {
                   const rows: TodoRow[] = [];
                   const n = (k: number, w: string) => `${k} ${w}${k === 1 ? '' : 's'}`;
-                  const showStatus = (k: ApprovalKey) => {
-                    setEvApproval(k);
-                    setTimeout(() => evListRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
-                  };
                   if (evaluator && formsState === 'ok' && intakeGroups.length) {
                     rows.push({
                       key: 'forms',
                       tone: 'calm',
                       icon: 'triage',
                       title: `${n(intakeGroups.length, 'new request')} from the online form`,
-                      sub: 'Log each one once — as done, approved, declined or for evaluation.',
+                      sub: `Log each one once. What has not happened yet goes to ${supervisorName()} before the Division Chief.`,
                       panel: (
                         <IntakeInbox
                           groups={intakeGroups}
@@ -17997,7 +20477,7 @@ function AppMain() {
                       icon: 'events',
                       title: `${n(triageQueue.length, 'request')} to evaluate`,
                       sub: 'Set the agreed services and your recommendation, then send each one to the Supervising SRS.',
-                      go: { label: 'Show them', onClick: () => showStatus('for-evaluation') },
+                      go: { label: 'Evaluate', onClick: () => setView('work') },
                     });
                   }
                   const toEndorse = events.filter((e) => e.approval === 'for-endorsement').length;
@@ -18009,7 +20489,7 @@ function AppMain() {
                       icon: 'compliance',
                       title: `${n(toEndorse, 'request')} to endorse`,
                       sub: 'Evaluated by the SRS II. Endorse each one to the Division Chief, or return it.',
-                      go: { label: 'Show them', onClick: () => showStatus('for-endorsement') },
+                      go: { label: 'Review', onClick: () => setView('work') },
                     });
                   }
                   if (myRole === 'dc' && toApprove) {
@@ -18019,7 +20499,7 @@ function AppMain() {
                       icon: 'compliance',
                       title: `${n(toApprove, 'request')} to approve`,
                       sub: 'Endorsed by the Supervising SRS. Approve or decline each one.',
-                      go: { label: 'Show them', onClick: () => showStatus('for-approval') },
+                      go: { label: 'Review', onClick: () => setView('work') },
                     });
                   }
                   if ((myRole === 'staff' || myRole === 'admin') && rosterName) {
@@ -18052,7 +20532,7 @@ function AppMain() {
                       key: 'checks',
                       tone: 'warn',
                       icon: 'register',
-                      title: `${n(checks, 'record')} need a quick fix`,
+                      title: `${n(checks, 'record')} ${checks === 1 ? 'needs' : 'need'} a quick fix`,
                       sub: 'Dates, reasons and steps that do not agree. Each one changes a figure on the Compliance page.',
                       panel: (
                         <DataChecks
@@ -18641,7 +21121,21 @@ function AppMain() {
                         period they were received. Data as of {pLabel.asOf}.
                       </p>
                     </div>
-                    <div className="av-seg no-print" role="group" aria-label="Reporting period">
+                    <div className="av-period-ctl no-print">
+                    <select
+                      className="av-btn-ghost av-select disabled:opacity-40"
+                      aria-label="Year"
+                      value={cYear}
+                      disabled={cPeriod === 'all'}
+                      onChange={(e) => setCYear(Number(e.target.value))}
+                    >
+                      {cYears.map((y) => (
+                        <option key={y} value={y}>
+                          {y}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="av-seg" role="group" aria-label="Reporting period">
                       {PERIOD_OPTIONS.map((o) => (
                         <button
                           key={o.key}
@@ -18652,6 +21146,7 @@ function AppMain() {
                           {o.label}
                         </button>
                       ))}
+                    </div>
                     </div>
                   </div>
                 </section>
@@ -18915,7 +21410,7 @@ function AppMain() {
                         <option key={k} value={k}>
                           {`${OFFICIAL[k].label || k} (${
                             k === SUPERVISOR_KEY ? 'Supervisor Tally' : shortRank(OFFICIAL[k].designation)
-                          })`}
+                          }${OFFICIAL[k].former ? ', former' : ''})`}
                         </option>
                       ))}
                     </select>
@@ -19041,7 +21536,7 @@ function AppMain() {
                       <ol>
                         {ipcrRoles.map((a) => (
                           <li key={a.id}>
-                            <span className="d">{fmtDate(a.dateCompleted || a.dateAssigned)}</span>
+                            <span className="d">{fmtDate(a.on)}</span>
                             <span className="x">
                               {a.eventTitle || a.eventId} <span className="m">· {a.roles.join(', ') || 'No role recorded'}</span>
                             </span>
@@ -19334,7 +21829,7 @@ function AppMain() {
                     <tr key={a.id} className="avoid-break text-sm">
                       <td className="border border-black p-2 text-center font-bold">{idx + 1}</td>
                       <td className="border border-black p-2 font-mono text-xs">
-                        {fmtDate(a.dateCompleted || a.dateAssigned)}
+                        {fmtDate(a.on)}
                       </td>
                       <td className="border border-black p-2 leading-relaxed">
                         {a.eventTitle || a.eventId}
@@ -19401,11 +21896,13 @@ function AppMain() {
       <nav className="av-mobnav no-print">
         {(
           [
-            { k: 'events', label: 'Events', g: 'events', badge: triageQueue.length + approvalQueue.length },
-            { k: 'production', label: 'Production', g: 'production', badge: 0 },
-            { k: 'compliance', label: 'Compliance', g: 'compliance', badge: 0 },
-            { k: 'pulse', label: 'Archive', g: 'archive', badge: 0 },
-            { k: 'reports', label: 'Reports', g: 'reports', badge: 0 },
+            { k: 'work', label: 'My work', g: 'work', badge: workCount },
+            { k: 'tracker', label: 'Tracker', g: 'track', badge: 0 },
+            { k: 'events', label: 'Events', g: 'events', badge: 0 },
+            // v7.5: apat lang at "More" — ang iba ay nasa menu. Ang DC ay walang Production.
+            myRole === 'dc'
+              ? { k: 'compliance', label: 'Reports', g: 'compliance', badge: 0 }
+              : { k: 'production', label: 'Board', g: 'production', badge: 0 },
           ] as { k: ViewKey; label: string; g: IconName; badge: number }[]
         )
           .filter((m) => !navKeys || navKeys.includes(m.k))
@@ -19424,10 +21921,14 @@ function AppMain() {
             {m.badge > 0 && <span className="b">{m.badge}</span>}
           </button>
         ))}
+        <button type="button" className="av-mobtab relative" onClick={() => setNavOpen(true)}>
+          <Icon name="menu" size={20} />
+          <span className="av-mobtab-l">More</span>
+        </button>
       </nav>
 
       {/* Mabilis na paggawa, abot ng hinlalaki. */}
-      {evaluator && (
+      {evaluator && view !== 'team' && (
       <button
         onClick={() => {
           setView('events');
@@ -19497,8 +21998,14 @@ function AppMain() {
       )}
       {evModal.open && (
         <EventModal
+          // v7.5: bagong form bawat record. Dati, "Open EVT-… instead" ay pinapalitan lang ang
+          // pamagat ng window; ang laman ng bagong request ang nase-save sa lumang record.
+          key={evModal.editing?.id ?? evModal.prefill?.id ?? 'new'}
           existing={evModal.editing}
           prefill={evModal.prefill ?? null}
+          latest={evModal.editing ? events.find((e) => e.id === evModal.editing!.id) ?? null : null}
+          onDecide={decideEvent}
+          canNote={serverVersion >= SERVER_75}
           intent={evModal.intent}
           onLogPast={logFormAsPast}
           onMarkDone={(ev) => {
@@ -19527,6 +22034,7 @@ function AppMain() {
       )}
       {importOpen && (
         <ImportModal
+          events={events}
           onClose={() => setImportOpen(false)}
           onImport={importEvents}
           submitting={submitting}
@@ -19547,14 +22055,20 @@ function AppMain() {
           submitting={submitting}
         />
       )}
+      {teamEdit && teamInfo && (
+        <PersonSheet
+          person={teamEdit.person}
+          people={teamInfo.people}
+          me={rosterName}
+          onClose={() => setTeamEdit(null)}
+          onSave={savePerson}
+        />
+      )}
       {drawerPerson && (
         <PersonnelDrawer
           name={drawerPerson.name}
           tasks={tasks.filter((t) => t.person.toLowerCase() === String(drawerPerson.name).toLowerCase())}
-          image={drawerPerson.image}
-          records={coverages.filter((c) =>
-            (c.personnel || '').toLowerCase().includes(drawerPerson.name.toLowerCase())
-          )}
+          records={coverages.filter((c) => isIn(c.personnel, drawerPerson.name))}
           onClose={() => setDrawerPerson(null)}
           onGenerateIPCR={() => {
             setSelectedIPCRPersonnel(drawerPerson.name);
@@ -20607,7 +23121,7 @@ html[data-theme='dark'] .av-nav[data-on='1'] svg { color: #8DBAD9; }
 .av-tally-legend i[data-s='live'] { background: var(--tally-live); }
 .av-tally-legend i[data-s='progress'] { background: var(--tally-post); }
 .av-tally { display: grid; gap: 16px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-@media (min-width: 1024px) { .av-tally { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (min-width: 1024px) { .av-tally { grid-template-columns: repeat(4, minmax(0, 1fr)); } .av-tally[data-n='3'] { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .av-tally-card {
   position: relative; display: flex; flex-direction: column; min-width: 0; overflow: hidden; text-align: left;
   background: var(--card); border: 1px solid var(--rule); border-radius: var(--r-card); box-shadow: var(--lift);
@@ -20619,14 +23133,6 @@ html[data-theme='dark'] .av-nav[data-on='1'] svg { color: #8DBAD9; }
 .av-tally-card .lamp { position: absolute; inset: 0 0 auto 0; z-index: 2; height: 6px; background: var(--tally-off); transition: background-color .2s; }
 .av-tally-card[data-s='live'] .lamp { background: var(--tally-live); }
 .av-tally-card[data-s='progress'] .lamp { background: var(--tally-post); }
-.av-tally-card .pic { position: relative; display: block; aspect-ratio: 16 / 10; overflow: hidden; background: #1E2223; }
-.av-tally-card .pic img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 50% 16%; }
-.av-tally-card .pic .ini { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #E8EDF2; font-size: 28px; font-weight: 600; }
-.av-tally-card .tag {
-  position: absolute; left: 12px; top: 18px; padding: 4px 8px; border-radius: 6px;
-  background: var(--tally-live); color: #fff; font-size: 12.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase;
-}
-.av-tally-card[data-s='progress'] .tag { background: var(--tally-post); color: #15191E; }
 .av-tally-card .cap { display: flex; flex-direction: column; gap: 2px; padding: 14px 16px 12px; }
 .av-tally-card .nm { font-size: 17px; font-weight: 600; color: var(--ink); }
 .av-tally-card .rk { font-size: 14px; color: var(--ink-3); }
@@ -20640,10 +23146,6 @@ html[data-theme='dark'] .av-nav[data-on='1'] svg { color: #8DBAD9; }
 .av-tally-card .ctr [data-alert='1'] b { color: var(--refused); }
 @media (max-width: 479px) {
   .av-tally { grid-template-columns: minmax(0, 1fr); }
-  .av-tally-card { display: grid; grid-template-columns: 92px minmax(0, 1fr); }
-  .av-tally-card .pic { grid-row: 1 / span 2; aspect-ratio: auto; height: 100%; min-height: 118px; }
-  .av-tally-card .pic img { object-position: 50% 12%; }
-  .av-tally-card .tag { display: none; }
   .av-tally-card .ctr span { padding: 8px 12px; }
 }
 
@@ -20674,7 +23176,6 @@ html[data-theme='dark'] .av-nav[data-on='1'] svg { color: #8DBAD9; }
   border-radius: 50%; background: #1E2223; color: #E8EDF2; font-size: 12.5px; font-weight: 600; box-shadow: 0 0 0 2px var(--card);
 }
 .av-run-av:first-child { margin-left: 0; }
-.av-run-av img { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
 .av-run-av::after { content: ''; position: absolute; right: -1px; bottom: -1px; width: 11px; height: 11px; border-radius: 50%; background: var(--tally-off); box-shadow: 0 0 0 2px var(--card); }
 .av-run-av[data-s='live']::after { background: var(--tally-live); }
 .av-run-av[data-s='progress']::after { background: var(--tally-post); }
@@ -20941,11 +23442,9 @@ html[data-theme='dark'] .av-wait .av-dot { color: #0B0C0E; }
 .av-step { border: 1px solid var(--rule-soft); border-radius: 14px; background: var(--surface-2); box-shadow: inset 0 2px 0 var(--c, var(--rule-strong)); }
 
 /* Crew today on Production: the faces live on the Stage, so these become channel strips. */
-.av-tally-card .pic { display: none; }
 .av-tally-card .lamp { height: 4px; }
 .av-tally-card .cap { padding: 18px 18px 12px; }
 .av-tally-card .nm { font-size: 18px; font-weight: 500; letter-spacing: -0.02em; }
-@media (max-width: 479px) { .av-tally-card { display: flex; } }
 
 /* ---- The Stage ---------------------------------------------------------- */
 .av-band.av-hero {
@@ -20962,36 +23461,13 @@ html[data-theme='dark'] .av-band.av-hero { box-shadow: inset 0 0 0 1px rgba(255,
   width: auto; height: auto; transform: none; border-radius: inherit; opacity: .07; mix-blend-mode: overlay;
   background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 }
-.av-band > .av-stage-media { position: absolute; inset: 0 0 auto 0; height: 430px; z-index: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.av-stage-fig { position: relative; margin: 0; overflow: hidden; animation: avStageIn 1.6s var(--ease-out) both; animation-delay: calc(var(--i, 0) * 70ms); }
-.av-stage-fig img {
-  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 50% 0%;
-  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 16%, #000 84%, transparent 100%);
-  mask-image: linear-gradient(90deg, transparent 0%, #000 16%, #000 84%, transparent 100%);
-}
-.av-stage-fig::before { content: ''; position: absolute; z-index: 2; top: 0; left: 20%; right: 20%; height: 3px; border-radius: 0 0 3px 3px; }
-.av-stage-fig[data-s='live']::before { background: var(--lamp-live); box-shadow: 0 0 22px 3px rgba(255,69,58,.5); }
-.av-stage-fig[data-s='progress']::before { background: var(--lamp-post); box-shadow: 0 0 22px 3px rgba(255,191,31,.4); }
-.av-stage-fig .lamp {
-  position: absolute; z-index: 2; top: 18px; left: 50%; transform: translateX(-50%);
-  display: inline-flex; align-items: center; gap: 8px; height: 26px; padding: 0 11px 0 9px; white-space: nowrap;
-  border-radius: 999px; background: rgba(11,12,13,.46);
-  backdrop-filter: blur(12px) saturate(1.3); -webkit-backdrop-filter: blur(12px) saturate(1.3);
-  box-shadow: inset 0 0 0 1px rgba(255,255,255,.12), inset 0 1px 0 rgba(255,255,255,.08);
-  font-family: var(--font-mono); font-size: 11px; font-weight: 500; letter-spacing: .12em; text-transform: uppercase; color: rgba(244,244,241,.9);
-  animation: avFadeIn .5s var(--ease-out) both; animation-delay: calc(.5s + var(--i, 0) * 80ms);
-}
-.av-stage-fig .lamp em { font-style: normal; color: rgba(244,244,241,.56); }
-.av-stage-fig .lamp i { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; background: var(--lamp-off); }
-.av-stage-fig[data-s='live'] .lamp i { background: var(--lamp-live); box-shadow: 0 0 0 3px rgba(255,69,58,.2), 0 0 12px rgba(255,69,58,.8); }
-.av-stage-fig[data-s='progress'] .lamp i { background: var(--lamp-post); box-shadow: 0 0 0 3px rgba(255,191,31,.18), 0 0 12px rgba(255,191,31,.7); }
-.av-stage-fig[data-s='live'] .lamp em { color: #FF9A92; }
-.av-stage-fig[data-s='progress'] .lamp em { color: #FFD166; }
+.av-band > .av-stage-media { position: absolute; inset: 0 0 auto 0; height: 430px; z-index: 0; overflow: hidden; }
+.av-stage-media img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 62% 34%; animation: avStageIn 1.6s var(--ease-out) both; }
 .av-band > .av-stage-scrim {
   position: absolute; inset: 0 0 auto 0; height: 430px; z-index: 1; pointer-events: none;
   background:
-    linear-gradient(180deg, rgba(11,12,13,0) 0%, rgba(11,12,13,.04) 36%, rgba(11,12,13,.72) 62%, #0B0C0D 94%),
-    linear-gradient(90deg, rgba(11,12,13,.4) 0%, rgba(11,12,13,0) 42%);
+    linear-gradient(180deg, rgba(11,12,13,.34) 0%, rgba(11,12,13,.1) 30%, rgba(11,12,13,.66) 64%, #0B0C0D 96%),
+    linear-gradient(90deg, rgba(11,12,13,.82) 0%, rgba(11,12,13,.5) 34%, rgba(11,12,13,0) 72%);
 }
 .av-band > .av-stage-copy { position: relative; z-index: 2; width: 100%; max-width: none; margin: 0; }
 .av-stage-hud {
@@ -21066,7 +23542,6 @@ html[data-theme='dark'] .av-band.av-hero { box-shadow: inset 0 0 0 1px rgba(255,
 .av-mobtab .b, html[data-theme='dark'] .av-mobtab .b { box-shadow: 0 0 0 2px var(--stage); }
 
 /* ---- Responsive --------------------------------------------------------- */
-@media (max-width: 1279px) { .av-stage-fig .lamp em { display: none; } }
 @media (max-width: 1023px) {
   .av-band.av-hero { min-height: 0; margin: 16px 16px 0; padding: 0 24px; border-radius: 24px; }
   .av-band > .av-stage-media { position: relative; inset: auto; height: 300px; margin: 0 -24px; }
@@ -21084,14 +23559,13 @@ html[data-theme='dark'] .av-band.av-hero { box-shadow: inset 0 0 0 1px rgba(255,
   .av-band > .av-stage-scrim { height: 232px; }
   .av-band .av-hero-h { font-size: 44px; }
   .av-band .av-hero-p { font-size: 15px; }
-  .av-stage-fig .lamp { top: 12px; height: 22px; gap: 6px; padding: 0 8px 0 7px; font-size: 10px; letter-spacing: .08em; }
   .av-band > .av-kpis .av-kpi, html[data-theme='dark'] .av-band > .av-kpis .av-kpi { padding: 14px 14px 18px; }
   .av-band > .av-kpis .av-kpi .v { font-size: 30px; }
   .av-band > .av-kpis .av-kpi .s { white-space: normal; }
   .av-band.av-hero.slim { padding: 24px 20px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .av-stage-fig, .av-stage-fig .lamp, .av-stage-hud, .av-band .av-hero-k, .av-band .av-hero-h, .av-band .av-hero-p,
+  .av-stage-media img, .av-stage-hud, .av-band .av-hero-k, .av-band .av-hero-h, .av-band .av-hero-p,
   .av-band .av-stage-copy [class~="text-white/80"], .av-band .av-stage-cta, .av-band > .av-kpis,
   .av-page main[class~="max-w-[1400px]"] > * { animation: none; }
 }
@@ -21207,6 +23681,7 @@ html[data-theme='dark'] .av-secnav { background: rgba(8,9,10,.82); }
 .av-secnav button:focus-visible { outline: 2px solid var(--signal); outline-offset: 1px; }
 
 .av-period { margin-bottom: 12px; }
+.av-period-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; max-width: 100%; }
 .av-period .av-seg { flex-wrap: nowrap; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
 .av-period .av-seg::-webkit-scrollbar { display: none; }
 
@@ -21221,11 +23696,14 @@ html[data-theme='dark'] .av-secnav { background: rgba(8,9,10,.82); }
 .av-band.is-slate .av-hero-p { margin-top: 10px; font-size: 15.5px; max-width: 38rem; }
 .av-band.is-slate .av-stage-copy [class~="text-white/80"] { margin-top: 10px; }
 .av-crew { display: flex; align-items: center; animation: avFadeUp .6s .12s var(--ease-out) both; }
-.av-band.is-slate > .av-crew { position: absolute; top: 21px; right: 40px; z-index: 3; }
+.av-band > .av-crew { position: absolute; top: 24px; right: 40px; z-index: 4; }
+.av-band.is-slate > .av-crew { top: 21px; }
 .av-crew-c { position: relative; flex: none; width: 34px; height: 34px; margin-left: 7px; border-radius: 50%; }
 .av-crew-c:first-child { margin-left: 0; }
-.av-crew-c .ph { position: absolute; inset: 0; overflow: hidden; border-radius: 50%; background: #17181B; box-shadow: inset 0 0 0 1px rgba(255,255,255,.14); }
-.av-crew-c .ph img { position: absolute; left: -47%; top: -12%; width: 194%; max-width: none; height: auto; }
+.av-crew-c .ph {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; border-radius: 50%;
+  background: #1C1E22; box-shadow: inset 0 0 0 1px rgba(255,255,255,.16); font-size: 13px; font-weight: 600; color: rgba(244,244,241,.92);
+}
 .av-crew-c i { position: absolute; right: -1px; bottom: -1px; width: 10px; height: 10px; border-radius: 50%; background: #62666D; box-shadow: 0 0 0 2px var(--stage); }
 .av-crew-c[data-s='live'] i { background: var(--lamp-live); }
 .av-crew-c[data-s='progress'] i { background: var(--lamp-post); }
@@ -21385,7 +23863,7 @@ html[data-theme='dark'] .av-secnav { background: rgba(8,9,10,.82); }
 /* ---- Responsive ------------------------------------------------------------ */
 @media (max-width: 1023px) {
   .av-band.av-hero.is-slate { padding: 24px 24px 0; }
-  .av-band.is-slate > .av-crew { top: 19px; right: 24px; }
+  .av-band > .av-crew, .av-band.is-slate > .av-crew { top: 19px; right: 24px; }
   .av-band.is-slate > .av-stage-copy { margin-top: 0; }
   .av-band.is-slate .av-hero-h { font-size: 44px; }
   .av-stage-side { align-items: flex-start; }
@@ -21411,9 +23889,6 @@ html[data-theme='dark'] .av-secnav { background: rgba(8,9,10,.82); }
 }
 @media (max-width: 639px) {
   .av-band.av-hero.is-slate { padding: 20px 20px 0; }
-  .av-band.is-slate > .av-crew { top: 18px; right: 20px; }
-  .av-band.is-slate .av-crew-c { width: 28px; height: 28px; margin-left: 4px; }
-  .av-band.is-slate .av-crew-c i { width: 9px; height: 9px; }
   .av-band.is-slate .av-stage-hud .dt { display: none; }
   .av-band.is-slate .av-hero-h { font-size: 36px; }
   .av-band.is-slate > .av-stage-copy { padding-bottom: 22px; }
@@ -21495,4 +23970,231 @@ html[data-theme='dark'] .av-secnav { background: rgba(8,9,10,.82); }
   /* Ang buwanang talaan (12 buwan + kabuuan) ay pahiga; ang iba ay patayo. */
   @page av-wide { size: A4 landscape; margin: 13mm 12mm; }
 }
+
+/* =====================================================================
+   v7.5 · FIELD — My work, Tracker, and the event form on a phone.
+   Last in the string. Parehong kulay, font at card ng v7.4; ang bago lang
+   ay ang mga piraso ng dalawang bagong pahina at ang malalaking pindutan.
+   ===================================================================== */
+
+/* ---- People are initials, not photos -------------------------------------------- */
+.av-mono { flex: none; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; background: var(--ink); color: var(--paper); font-weight: 600; letter-spacing: -0.01em; }
+.av-run-av.is-more, .av-run-av.is-more::after { background: var(--surface-2); box-shadow: 0 0 0 2px var(--card); color: var(--ink-3); }
+.av-run-av.is-more::after { display: none; }
+
+/* ---- My work --------------------------------------------------------------- */
+.av-work { display: flex; flex-direction: column; gap: 32px; max-width: 760px; margin: 0 auto; }
+.av-wk-ct { color: var(--ink-3); font-weight: 500; font-variant-numeric: tabular-nums; }
+.av-wk-list { display: grid; gap: 14px; margin: 0; padding: 0; list-style: none; }
+.av-wk { display: flex; flex-direction: column; min-width: 0; }
+.av-wk-h { padding: 18px 20px 14px; }
+.av-wk-h .k { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 14px; font-size: 13px; color: var(--ink-3); }
+.av-wk-h h4 { margin-top: 3px; font-size: 18px; font-weight: 600; line-height: 1.3; letter-spacing: -0.015em; color: var(--ink); text-wrap: pretty; }
+.av-wk-h .s { margin-top: 6px; font-size: 13px; color: var(--warn); }
+.av-wk-facts { display: grid; grid-template-columns: 6.4rem minmax(0, 1fr); gap: 7px 14px; margin: 0; padding: 0 20px 16px; font-size: 14px; line-height: 1.5; }
+.av-wk-facts dt { color: var(--ink-3); }
+.av-wk-facts dd { min-width: 0; margin: 0; color: var(--ink); overflow-wrap: anywhere; }
+.av-wk-sub, .av-wk-line { display: block; }
+.av-wk-sub { color: var(--warn); }
+.av-wk-soon { margin-left: 8px; font-weight: 600; color: var(--ink); }
+.av-wk-f { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; padding: 16px 20px 18px; border-top: 1px solid var(--rule-soft); }
+.av-wk-f > .av-decide, .av-wk-f > .av-decide-row, .av-wk-f > .av-wk-in, .av-wk-f > .av-wk-q, .av-wk-f > .av-wk-steps, .av-wk-f > .av-wk-prog { align-self: stretch; }
+.av-wk-link { padding: 4px 0; font-size: 14px; font-weight: 500; color: var(--signal-strong); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; }
+html[data-theme='dark'] .av-wk-link { color: var(--ch-1); }
+.av-wk-link:hover { text-decoration-color: currentColor; }
+.av-wk-q { margin: 0; padding: 0; border: 0; }
+.av-wk-q legend, .av-wk-in > span, .av-decide-l { display: block; margin-bottom: 6px; padding: 0; font-size: 13.5px; font-weight: 500; color: var(--ink-2); }
+.av-wk-tick { display: flex; align-items: center; gap: 12px; min-height: 44px; font-size: 15px; color: var(--ink); cursor: pointer; }
+.av-wk-tick + .av-wk-tick { border-top: 1px solid var(--rule-soft); }
+.av-wk-tick input { flex: none; width: 20px; height: 20px; accent-color: var(--signal-strong); }
+.av-wk-in, .av-decide label { display: block; }
+.av-wk-in textarea, .av-wk-in input, .av-decide textarea {
+  width: 100%; padding: 10px 12px; border: 1px solid var(--rule-strong); border-radius: 10px; background: var(--card);
+  font: inherit; font-size: 15px; line-height: 1.5; color: var(--ink);
+}
+.av-wk-in textarea:focus, .av-wk-in input:focus, .av-decide textarea:focus { outline: 2px solid var(--signal); outline-offset: 1px; border-color: transparent; }
+.av-wk-in textarea::placeholder, .av-wk-in input::placeholder, .av-decide textarea::placeholder { color: var(--ink-4); }
+.av-wk-in.is-row { display: flex; align-items: center; gap: 12px; }
+.av-wk-in.is-row > span { flex: none; margin: 0; }
+.av-wk-in.is-row input { width: auto; }
+.av-wk-prog { height: 5px; overflow: hidden; border-radius: 99px; background: var(--rule-soft); }
+.av-wk-prog span { display: block; height: 100%; border-radius: inherit; background: var(--signal); transition: width .3s ease-out; }
+.av-wk-next { align-self: stretch; }
+.av-wk-steps { margin: 0; padding: 0; list-style: none; }
+.av-wk-steps li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 9px 0; border-top: 1px solid var(--rule-soft); font-size: 14.5px; color: var(--ink); }
+.av-wk-go { display: flex; align-items: center; gap: 14px; width: 100%; padding: 16px 20px; border: 1px solid var(--rule); border-radius: var(--r-card); background: var(--card); text-align: left; font-size: 14px; color: var(--ink-3); }
+.av-wk-go:hover { border-color: var(--rule-strong); }
+.av-wk-go svg { flex: none; color: var(--signal-strong); }
+html[data-theme='dark'] .av-wk-go svg { color: var(--ch-1); }
+.av-wk-go b { display: block; font-size: 15.5px; font-weight: 600; color: var(--ink); }
+
+/* ---- Team ------------------------------------------------------------------------ */
+.av-team-list { margin: 14px 0 0; padding: 0; overflow: hidden; list-style: none; }
+.av-team-list li + li { border-top: 1px solid var(--rule-soft); }
+.av-team-list li > button, .av-team-list .r { display: grid; grid-template-columns: auto minmax(0, 1.2fr) minmax(0, 1fr) auto; align-items: center; gap: 4px 16px; width: 100%; padding: 14px 20px; text-align: left; }
+.av-team-list li > button:not(:disabled):hover { background: var(--surface-2); }
+.av-team-list li > button:focus-visible { outline: 2px solid var(--signal); outline-offset: -2px; }
+.av-team-list .main, .av-team-list .acc { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.av-team-list .t { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; color: var(--ink); }
+.av-team-list .t em { margin-left: 8px; font-size: 13px; font-weight: 400; font-style: normal; color: var(--ink-3); }
+.av-team-list .m, .av-team-list .acc { font-size: 13.5px; line-height: 1.45; color: var(--ink-3); overflow-wrap: anywhere; }
+.av-team-list .acc b { font-weight: 500; color: var(--ink-2); }
+.av-team-list .w { font-size: 13px; color: var(--warn); }
+.av-team-list .go { font-size: 14px; font-weight: 500; color: var(--signal-strong); }
+html[data-theme='dark'] .av-team-list .go { color: var(--ch-1); }
+.av-ps { display: flex; flex-direction: column; align-items: flex-start; gap: 18px; }
+.av-ps > .av-wk-in, .av-ps > .av-wk-q { align-self: stretch; }
+.av-wk-in small { display: block; margin-top: 6px; font-size: 13px; line-height: 1.45; color: var(--ink-3); }
+.av-wk-in small.is-warn { color: var(--warn); }
+.av-wk-in input:disabled { background: var(--surface-2); color: var(--ink-3); }
+.av-wk-bad { display: block; margin-top: 6px; font-size: 13.5px; font-weight: 500; color: var(--bad); }
+.av-wk-tick.is-tall { align-items: flex-start; padding: 11px 0; }
+.av-wk-tick.is-tall input { margin-top: 2px; }
+.av-wk-tick b { display: block; font-weight: 500; }
+.av-wk-tick small { display: block; margin-top: 1px; font-size: 13.5px; line-height: 1.45; color: var(--ink-3); }
+.av-wk-tick:has(input:disabled) { opacity: .5; cursor: not-allowed; }
+.av-wk-link.is-stop, html[data-theme='dark'] .av-wk-link.is-stop { color: var(--bad); }
+
+/* ---- Decisions: one tap, then a confirmation ----------------------------------- */
+.av-decide-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.av-decide-row .av-btn, .av-decide-row .av-btn-ghost, .av-wk-next { min-height: 46px; justify-content: center; font-size: 15px; }
+.av-decide-q { margin-bottom: 12px; font-size: 15.5px; font-weight: 600; line-height: 1.4; color: var(--ink); }
+.av-decide.is-open .av-decide-row { margin-top: 12px; }
+.av-decide-more { padding: 8px 0; font-size: 14px; color: var(--ink-3); text-decoration: underline; text-underline-offset: 3px; }
+.av-btn-ghost.is-stop, html[data-theme='dark'] .av-btn-ghost.is-stop { color: var(--bad); }
+.av-btn.is-stop, html[data-theme='dark'] .av-btn.is-stop { background-color: #A30000; color: #fff; }
+.av-btn.is-stop:hover, html[data-theme='dark'] .av-btn.is-stop:hover { background-color: #850000; }
+
+/* ---- Tracker ---------------------------------------------------------------- */
+.av-tracker { display: flex; flex-direction: column; gap: 16px; max-width: 980px; margin: 0 auto; }
+.av-tracker-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.av-tracker-q { display: flex; flex: 1 1 280px; align-items: center; gap: 10px; min-height: 44px; padding: 0 14px; border: 1px solid var(--rule); border-radius: 999px; background: var(--card); color: var(--ink-3); }
+.av-tracker-q:focus-within { outline: 2px solid var(--signal); outline-offset: 1px; }
+.av-tracker-q input { flex: 1; min-width: 0; border: 0; background: transparent; font: inherit; font-size: 15px; color: var(--ink); outline: none; }
+.av-tracker-q input::placeholder { color: var(--ink-4); }
+.av-tracker-q button { display: inline-flex; padding: 6px; color: var(--ink-3); }
+.av-hold { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1px; overflow: hidden; border: 1px solid var(--rule); border-radius: 14px; background: var(--rule-soft); }
+.av-hold button { min-width: 0; padding: 13px 16px 14px; background: var(--card); text-align: left; color: var(--ink-3); }
+.av-hold button:disabled { opacity: .55; }
+.av-hold button[data-on='1'] { box-shadow: inset 0 -3px 0 var(--signal); }
+.av-hold button:focus-visible { outline: 2px solid var(--signal); outline-offset: -2px; }
+.av-hold b { display: block; font-size: 26px; font-weight: 500; line-height: 1.1; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; color: var(--ink); }
+.av-hold span { display: block; margin-top: 3px; font-size: 13px; line-height: 1.35; }
+.av-tk-list { margin: 0; padding: 0; overflow: hidden; list-style: none; }
+.av-tk + .av-tk { border-top: 1px solid var(--rule-soft); }
+.av-tk-b { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 31rem); gap: 2px 28px; width: 100%; padding: 15px 20px 16px; text-align: left; }
+.av-tk-b:hover { background: var(--surface-2); }
+.av-tk-b:focus-visible { outline: 2px solid var(--signal); outline-offset: -2px; }
+.av-tk-b > * { grid-column: 1; min-width: 0; }
+.av-tk-b .t { font-size: 15.5px; font-weight: 600; line-height: 1.35; letter-spacing: -0.01em; color: var(--ink); text-wrap: pretty; }
+.av-tk-b .m { font-size: 13px; color: var(--ink-3); }
+.av-tk-b .av-tb { grid-column: 2; grid-row: 1 / span 4; align-self: center; }
+.av-tk-b .w { display: flex; flex-wrap: wrap; gap: 0 10px; margin-top: 5px; font-size: 14px; color: var(--ink-2); }
+.av-tk-b .w b { font-weight: 600; color: var(--ink); }
+.av-tk-b .f { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-top: 3px; }
+.av-tk-b .f .av-state { white-space: normal; }
+.av-tb { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; margin: 0; padding: 0; list-style: none; }
+.av-tb li { min-width: 0; }
+.av-tb i { display: block; height: 5px; border-radius: 99px; background: var(--rule); }
+.av-tb span { display: block; margin-top: 6px; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-4); }
+.av-tb [data-s='done'] i { background: var(--signal); }
+.av-tb [data-s='past'] i { background: var(--ch-2); }
+.av-tb [data-s='now'] i { background: var(--edge-warn); }
+.av-tb [data-s='skip'] i { background: var(--bad); }
+.av-tb [data-s='stop'] i { background: var(--ink-3); }
+.av-tb [data-s='now'] span, .av-tb [data-s='skip'] span, .av-tb [data-s='stop'] span { font-weight: 600; color: var(--ink); }
+.av-tb [data-s='done'] span, .av-tb [data-s='past'] span { color: var(--ink-3); }
+.av-tk-d { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 20px 32px; padding: 4px 20px 22px; }
+.av-tk-steps { margin: 0; padding: 0; list-style: none; }
+.av-tk-steps li { position: relative; display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 0 12px; padding-bottom: 13px; font-size: 14px; }
+.av-tk-steps li:last-child { padding-bottom: 0; }
+.av-tk-steps li:not(:last-child)::before { content: ''; position: absolute; left: 6px; top: 14px; bottom: -3px; width: 1.5px; background: var(--rule); }
+.av-tk-steps i { position: relative; width: 11px; height: 11px; margin: 5px 0 0 1px; border: 2px solid var(--rule-strong); border-radius: 50%; background: var(--card); }
+.av-tk-steps [data-s='done'] i { border-color: var(--signal); background: var(--signal); }
+.av-tk-steps [data-s='past'] i { border-color: var(--ch-2); background: var(--ch-2); }
+.av-tk-steps [data-s='now'] i { border-color: var(--edge-warn); background: var(--edge-warn); }
+.av-tk-steps [data-s='skip'] i { border-color: var(--bad); background: var(--bad); }
+.av-tk-steps [data-s='stop'] i { border-color: var(--ink-3); background: var(--ink-3); }
+.av-tk-steps .n { color: var(--ink); }
+.av-tk-steps [data-s='next'] .n { color: var(--ink-4); }
+.av-tk-steps .d { grid-column: 2; font-size: 13px; color: var(--ink-3); }
+.av-tk-x { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.av-tk-x .av-wk-facts { padding: 0; }
+.av-tk-log ul { margin: 8px 0 4px; padding: 0; list-style: none; }
+.av-tk-log li { padding: 4px 0; font-size: 13.5px; line-height: 1.5; color: var(--ink-2); overflow-wrap: anywhere; }
+.av-tk-log .d { margin-right: 6px; font-variant-numeric: tabular-nums; color: var(--ink-3); }
+.av-tk-act { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
+.av-tk-act > .av-decide { align-self: stretch; }
+.av-tk-none { padding: 28px 0; text-align: center; }
+
+/* ---- Compact slate for the two pages ------------------------------------------- */
+.av-band.is-slate.is-work .av-stage-cta { display: none; }
+
+@media (max-width: 899px) {
+  .av-hold { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .av-hold button:first-child { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 8px; }
+  .av-hold button:first-child span { margin: 0; }
+  .av-tk-b { grid-template-columns: minmax(0, 1fr); padding: 15px 16px 16px; }
+  .av-tk-b .av-tb { grid-column: 1; grid-row: auto; align-self: auto; margin-top: 11px; }
+  .av-tk-b .av-tb span { display: none; }
+  .av-tk-d { grid-template-columns: minmax(0, 1fr); padding: 6px 16px 20px; }
+}
+@media (max-width: 639px) {
+  .av-work { gap: 28px; }
+  .av-band.is-slate.is-work { padding-top: 16px; }
+  .av-band.is-slate.is-work .av-stage-hud, .av-band.is-slate.is-work .av-hero-k span,
+  .av-band.is-slate.is-work .av-stage-copy [class~="text-white/80"] { display: none; }
+  .av-band.is-slate.is-work > .av-stage-copy { padding-bottom: 18px; }
+  .av-band.is-slate.is-work .av-hero-h { font-size: 30px; }
+  .av-band.is-slate.is-work .av-hero-p { margin-top: 8px; font-size: 14.5px; }
+  .av-team .av-sec-row .av-btn { width: 100%; min-height: 46px; justify-content: center; }
+  .av-team-list li > button, .av-team-list .r { grid-template-columns: auto minmax(0, 1fr) auto; padding: 14px 16px; }
+  .av-team-list .acc { grid-column: 2; }
+  .av-team-list .go, .av-team-list .r > .av-btn-ghost { grid-column: 3; grid-row: 1; }
+  /* Anim na tao pataas: hindi na kasya sa tabi ng oras. Nasa Board ang "Crew today". */
+  .av-band > .av-crew { display: none; }
+  /* Crew today: isang hilera bawat tao, hindi isang buong card. */
+  .av-tally { gap: 8px; }
+  .av-tally-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .av-tally-card .lamp { inset: 0 auto 0 0; width: 4px; height: auto; }
+  .av-tally-card .cap { gap: 0; padding: 12px 8px 12px 18px; }
+  .av-tally-card .nm { font-size: 16px; }
+  .av-tally-card .rk { display: none; }
+  .av-tally-card .st { margin-top: 2px; font-size: 13px; }
+  .av-tally-card .ctr { margin: 0; padding-right: 8px; border: 0; }
+  .av-tally-card .ctr span { align-items: center; padding: 0 5px; font-size: 12px; }
+  .av-tally-card .ctr span + span { border-left: 0; }
+  .av-tally-card .ctr b { font-size: 17px; }
+  .av-side-brand .av-wordmark { display: none; }
+  .av-wk-h { padding: 16px 16px 12px; }
+  .av-wk-facts { grid-template-columns: 5.6rem minmax(0, 1fr); padding: 0 16px 14px; }
+  .av-tk-x .av-wk-facts { padding: 0; }
+  .av-wk-f { padding: 14px 16px 16px; }
+  .av-decide-row .av-btn { flex: 1 1 100%; }
+  .av-decide-row .av-btn-ghost { flex: 1 1 auto; }
+  .av-decide.is-open .av-decide-row .av-btn { flex: 2 1 0; }
+  .av-decide.is-open .av-decide-row .av-btn-ghost { flex: 1 1 0; }
+  .av-wk-steps li > span:first-child { flex: 1 1 0; min-width: 0; }
+  .av-wk-steps .av-seg { flex: none; }
+  .av-wk-steps .av-seg button { min-height: 40px; padding-left: 9px; padding-right: 9px; font-size: 13px; }
+  .av-wk-steps .av-wk-in { flex: 1 1 100%; }
+  .av-tracker-top .av-seg { width: 100%; }
+  .av-tracker-top .av-seg button { flex: 1 1 auto; min-height: 40px; padding-left: 8px; padding-right: 8px; }
+  /* iPhone: kapag mas maliit sa 16px ang input, nag-zo-zoom ang buong pahina pagpindot. */
+  .av-wk-in textarea, .av-wk-in input, .av-decide textarea, .av-tracker-q input,
+  .av-evm input, .av-evm select, .av-evm textarea { font-size: 16px !important; }
+
+  /* Ang event form: buong screen, nakapako ang ulo at ang Save. */
+  .av-evm { padding: 0 !important; overflow: hidden; }
+  .av-evm > .av-float { display: flex; flex-direction: column; height: 100vh; height: 100dvh; border: 0 !important; border-radius: 0; }
+  .av-evm > .av-float > div:first-child, .av-evm > .av-float > div:last-child { flex: none; padding: 12px 16px; }
+  .av-evm > .av-float > div:last-child { flex-wrap: wrap; gap: 8px; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
+  .av-evm > .av-float > div:last-child > div { flex: 1 1 100%; }
+  .av-evm > .av-float > div:last-child button { flex: 1; min-height: 46px; justify-content: center; }
+  .av-evm-body { flex: 1 1 auto; max-height: none !important; min-height: 0; }
+  .av-evm-body > [class~="mx-6"] { margin-left: 16px; margin-right: 16px; }
+  .av-evm-body > [class~="p-6"] { padding: 16px; }
+  .av-evm-body label[class*="flex"] { min-height: 40px; }
+}
+@media (prefers-reduced-motion: reduce) { .av-wk-prog span { transition: none; } }
 `;
