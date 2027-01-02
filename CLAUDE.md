@@ -10,7 +10,7 @@ Dashboard ng AV team ng DOST-STII. Basahin muna ito bago gumalaw ng kahit ano.
 | Buong app (React 19, Vite, Tailwind 4) | `src/App.tsx`. Isang malaking file, sinasadya. Ang style ay nasa `AV_CSS`, sa dulo ng file. |
 | Mga tuntunin at computation | `src/features/*.ts`. Purong TypeScript: walang React, walang import mula sa App.tsx. |
 | Tests ng mga tuntunin | `tests/*.test.ts` |
-| Server | `AVNexus.gs`, `AVNexusConfig.gs`, `FormsBridge.gs` sa Google Apps Script. WALA sila rito; si Xyrus ang nagpe-paste. |
+| Server | `AVNexus.gs`, `AVNexusConfig.gs`, `FormsBridge.gs` sa Google Apps Script. WALA sila rito; si Xyrus ang nagpe-paste. Sa Apps Script, `Code.gs` ang pangalan ng `AVNexus.gs`. Huwag itong i-paste sa `AVNexusConfig.gs`: iisa ang scope nila, kaya titigil ang buong script. |
 | Deploy | Vercel, awtomatiko mula sa `main`. May preview ang bawat pull request. |
 
 | File sa `src/features` | Saklaw |

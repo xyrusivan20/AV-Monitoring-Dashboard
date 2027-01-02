@@ -15668,7 +15668,8 @@ function AppMain() {
           `The live AVNexus.gs is an older version (${out.version}). Until v7.5 is deployed, the server itself does not stop ` +
             'a request from skipping the Supervising SRS, does not check for duplicates, and refuses a save when two people ' +
             'save at the same moment.\n' +
-            'In Apps Script: paste the v7.5 AVNexus.gs and save, then Deploy → Manage deployments → ✏️ → ' +
+            'In Apps Script: open Code.gs (not AVNexusConfig.gs), replace everything in it with the v7.5 AVNexus.gs, and save. ' +
+            'Then Deploy → Manage deployments → ✏️ → ' +
             'Version: New version → Deploy, on both deployments.',
           ...(out.problems || []),
         ];
