@@ -26,6 +26,47 @@ export const REPORT_LINES: { key: string; label: string }[] = [
 export const TARGETS_2026 = [16, 17, 17, 24, 17, 17, 16, 17, 17, 16, 17, 17];
 export const ACTUAL_2025 = [25, 16, 25, 15, 20, 15, 23, 22, 21, 37, 15, 20];
 
+/**
+ * v7.5: MGA TARGET BAWAT TAON, Enero hanggang Disyembre. Kapag aprubado na ang target ng
+ * 2027, idagdag dito ang labindalawang bilang: `2027: [..]`. Habang wala, walang
+ * ipinapakitang porsiyento — hindi ito hinuhulaan mula sa nakaraang taon.
+ */
+export const TARGETS: Record<number, number[]> = { 2026: TARGETS_2026 };
+
+/** Opisyal na bilang ng mga taong bago pa ang AV Nexus. */
+const OFFICIAL_COUNTS: Record<number, number[]> = { 2025: ACTUAL_2025 };
+
+/** Ang bilang ng naunang taon: ang opisyal, o ang nasa records. null kapag walang mapagkukunan. */
+export function previousYear(rows: AccRow[], year: number): number[] | null {
+  if (OFFICIAL_COUNTS[year - 1]) return OFFICIAL_COUNTS[year - 1];
+  const rep = monthlyReport(rows, year - 1);
+  return rep.requests.some((n) => n > 0) ? rep.delivered : null;
+}
+
+/** Mga taong may laman, pinakabago muna. Laging kasama ang ngayong taon. */
+export function yearsWith(dates: (Date | null)[], now: Date): number[] {
+  const set = new Set<number>([now.getFullYear()]);
+  dates.forEach((d) => d && set.add(d.getFullYear()));
+  return Array.from(set).sort((a, b) => b - a);
+}
+
+/**
+ * Anong taon ang bubungad: ngayong taon kapag may natapos na; kung wala pa, ang
+ * pinakahuling mayroon. Ang ipinapasa ay petsa ng mga NATAPOS na request. Dati, pagsapit
+ * ng Enero ay puro zero ang ulat at hindi na mabuksan ang natapos na taon.
+ */
+export function startYear(dates: (Date | null)[], now: Date): number {
+  const y = now.getFullYear();
+  const past = dates.filter((d): d is Date => !!d && d.getFullYear() <= y).map((d) => d.getFullYear());
+  return past.length ? Math.max(...past) : y;
+}
+
+/** Ilang buwan ang kasama sa kabuuan: buo ang tapos nang taon; hanggang sa nakaraang buwan ang ngayong taon. */
+export function monthsCounted(year: number, now: Date, withCurrent: boolean): number {
+  if (year < now.getFullYear()) return 12;
+  return Math.min(12, Math.max(1, now.getMonth() + (withCurrent ? 1 : 0)));
+}
+
 /** Para sa bagong event na walang "Report lines" tag: mula sa naibigay na PM services. */
 const DEFAULT_LINES: Record<string, string[]> = {
   'photo coverage': ['a'],
@@ -136,21 +177,25 @@ export interface MonthlyReport {
   served: number[];
   declined: number[];
   excluded: number[];
+  /** v7.5: hindi pa tapos. Kaya laging: requests = served + declined + excluded + open. */
+  open: number[];
 }
 
 export function monthlyReport(rows: AccRow[], year: number): MonthlyReport {
   const z = () => Array(12).fill(0) as number[];
   const lines: Record<string, number[]> = {};
   REPORT_LINES.forEach((l) => (lines[l.key] = z()));
-  const out: MonthlyReport = { year, lines, delivered: z(), requests: z(), served: z(), declined: z(), excluded: z() };
+  const out: MonthlyReport = { year, lines, delivered: z(), requests: z(), served: z(), declined: z(), excluded: z(), open: z() };
   rows.forEach((r) => {
     if (!r.date || r.date.getFullYear() !== year) return;
     const m = r.date.getMonth();
     out.requests[m] += 1;
+    // Isang request, isang kinalabasan.
     if (r.approval === 'declined') out.declined[m] += 1;
-    if (r.approval === 'cancelled' || r.approval === 'rescheduled') out.excluded[m] += 1;
+    else if (r.approval === 'cancelled' || r.approval === 'rescheduled') out.excluded[m] += 1;
+    else if (r.delivered) out.served[m] += 1;
+    else out.open[m] += 1;
     if (!r.delivered) return;
-    out.served[m] += 1;
     reportLinesOf(r).forEach((k) => {
       if (lines[k]) {
         lines[k][m] += 1;
